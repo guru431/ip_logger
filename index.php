@@ -1,0 +1,246 @@
+<?php
+declare(strict_types=1);
+
+require __DIR__ . '/inc/bootstrap.php';
+
+$path = trim((string)parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH), '/');
+$qs = $_SERVER['QUERY_STRING'] ?? '';
+
+// Root and *.{gif,png,jpg,webp} → pixel mode.
+// Root is supported so <img src="https://links.example.com/?msg=..."> works without /i.gif suffix.
+if ($path === '' || $path === 'index.php' || preg_match('~\.(gif|png|jpe?g|webp)$~i', $path)) {
+    handle_pixel($path, $qs);
+    exit;
+}
+
+if (preg_match('~^[A-Za-z0-9_-]{3,32}$~', $path)) {
+    handle_click($path, $qs);
+    exit;
+}
+
+http_response_code(404);
+
+
+function handle_pixel(string $path, string $qs): void {
+    $ip = client_ip();
+    $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
+    $headers = all_request_headers();
+    $geo = geo_lookup($ip);
+    $uap = parse_ua($ua);
+
+    $visit = [
+        'kind'          => 'pixel',
+        'slug'          => null,
+        'target_url'    => null,
+        'ip'            => ip_to_binary($ip),
+        'ip_str'        => $ip,
+        'forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
+        'user_agent'    => $ua,
+        'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
+        'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
+        'request_path'  => '/' . $path,
+        'query_string'  => $qs ?: null,
+        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'is_proxy'      => looks_like_proxy($headers) ? 1 : 0,
+        'browser'       => $uap['browser']   ?: null,
+        'browser_v'     => $uap['browser_v'] ?: null,
+        'os'            => $uap['os']        ?: null,
+        'device'        => $uap['device'],
+    ] + $geo;
+
+    $id = insert_visit($visit);
+
+    tg_send(format_visit_message($visit));
+
+    serve_pixel($path);
+    fastcgi_finish_request_safe();
+}
+
+function handle_click(string $slug, string $qs): void {
+    $row = find_slug($slug);
+    if (!$row) { http_response_code(404); exit; }
+
+    $ip = client_ip();
+    $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
+    $headers = all_request_headers();
+    $geo = geo_lookup($ip);
+    $uap = parse_ua($ua);
+
+    $visit = [
+        'kind'          => 'click',
+        'slug'          => $slug,
+        'target_url'    => $row['target_url'],
+        'ip'            => ip_to_binary($ip),
+        'ip_str'        => $ip,
+        'forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
+        'user_agent'    => $ua,
+        'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
+        'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
+        'request_path'  => '/' . $slug,
+        'query_string'  => $qs ?: null,
+        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'is_proxy'      => looks_like_proxy($headers) ? 1 : 0,
+        'browser'       => $uap['browser']   ?: null,
+        'browser_v'     => $uap['browser_v'] ?: null,
+        'os'            => $uap['os']        ?: null,
+        'device'        => $uap['device'],
+    ] + $geo;
+
+    $id = insert_visit($visit);
+    increment_slug_visits((int)$row['id']);
+
+    tg_send(format_visit_message($visit, $row));
+
+    serve_click_html($id, $row['target_url']);
+}
+
+function serve_pixel(string $path): void {
+    $local = __DIR__ . '/' . basename($path);
+    $bin = (is_file($local) && filesize($local) > 0) ? (string)file_get_contents($local) : transparent_gif();
+
+    header('Content-Type: image/gif');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    header('Expires: Thu, 01 Jan 1970 00:00:00 GMT');
+    header('Content-Length: ' . strlen($bin));
+    // Ask Chromium browsers to send richer client hints on the NEXT request to this origin.
+    // No effect on the first hit; useful when the same browser opens another pixel/page later.
+    header('Accept-CH: Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-Mobile, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform');
+    header('Permissions-Policy: ch-ua-platform-version=*, ch-ua-arch=*, ch-ua-bitness=*, ch-ua-model=*, ch-ua-mobile=*, ch-ua-full-version-list=*, ch-ua-platform=*');
+    echo $bin;
+}
+
+function serve_click_html(int $visit_id, string $target): void {
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, no-cache');
+    // Accept-CH — Chrome attaches hints to subsequent requests to this origin (e.g. /fp.php).
+    // NOT using Critical-CH: it would make Chrome re-fetch this URL with hints, triggering a duplicate visit row.
+    header('Accept-CH: Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-Mobile, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform');
+    header('Permissions-Policy: ch-ua-platform-version=*, ch-ua-arch=*, ch-ua-bitness=*, ch-ua-model=*, ch-ua-mobile=*, ch-ua-full-version-list=*, ch-ua-platform=*');
+    $vid = (int)$visit_id;
+    $target_js = json_encode($target);
+    $target_safe = htmlspecialchars($target, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    ?><!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Loading…</title>
+<style>html,body{margin:0;background:#fafafa;font-family:system-ui,sans-serif;color:#888}
+.c{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:14px}</style>
+</head><body>
+<div class="c">Loading…</div>
+<noscript><meta http-equiv="refresh" content="0;url=<?= $target_safe ?>"></noscript>
+<script>
+(function(){
+const VID = <?= $vid ?>;
+const TARGET = <?= $target_js ?>;
+async function hash(s){
+  try{
+    const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));
+    return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,32);
+  }catch(e){
+    // Fallback for insecure context / no SubtleCrypto: DJB2 (weak, last resort).
+    let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))>>>0;return h.toString(16).padStart(8,'0');
+  }
+}
+async function collect(){
+  const fp = {};
+  try { fp.tz = Intl.DateTimeFormat().resolvedOptions().timeZone } catch(e){}
+  fp.tzOff = new Date().getTimezoneOffset();
+  fp.scr = [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth];
+  fp.dpr = window.devicePixelRatio || 1;
+  fp.cores = navigator.hardwareConcurrency || null;
+  fp.mem = navigator.deviceMemory || null;
+  fp.plat = navigator.platform || null;
+  fp.langs = navigator.languages || [navigator.language];
+  fp.touch = navigator.maxTouchPoints || 0;
+  fp.cookies = navigator.cookieEnabled;
+  fp.dnt = navigator.doNotTrack || (window.doNotTrack || null);
+  // canvas
+  try {
+    const c = document.createElement('canvas'); c.width=240; c.height=60;
+    const ctx = c.getContext('2d');
+    ctx.textBaseline='top'; ctx.font="14px 'Arial'";
+    ctx.fillStyle='#f60'; ctx.fillRect(125,1,62,20);
+    ctx.fillStyle='#069'; ctx.fillText('ip_logger © 🔎', 2, 15);
+    ctx.fillStyle='rgba(102,204,0,0.7)'; ctx.fillText('ip_logger © 🔎', 4, 17);
+    fp.canvas = await hash(c.toDataURL());
+  } catch(e){ fp.canvasErr = String(e).slice(0,80) }
+  // webgl
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const v = dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+      const r = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      fp.gpu = [String(v).slice(0,120), String(r).slice(0,255)];
+      fp.webglHash = await hash([gl.getParameter(gl.VERSION), gl.getParameter(gl.SHADING_LANGUAGE_VERSION), v, r].join('|'));
+    }
+  } catch(e){}
+  // audio
+  try {
+    const Ctor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (Ctor) {
+      const ac = new Ctor(1, 5000, 44100);
+      const osc = ac.createOscillator(); osc.type='triangle'; osc.frequency.value=10000;
+      const cmp = ac.createDynamicsCompressor();
+      [['threshold',-50],['knee',40],['ratio',12],['attack',0],['release',0.25]].forEach(([k,v])=>{ if(cmp[k] && cmp[k].setValueAtTime) cmp[k].setValueAtTime(v, ac.currentTime); });
+      osc.connect(cmp); cmp.connect(ac.destination); osc.start(0);
+      const buf = await ac.startRendering();
+      let sum = 0; const data = buf.getChannelData(0);
+      for (let i = 4500; i < 5000; i++) sum += Math.abs(data[i]);
+      fp.audio = await hash(sum.toString());
+    }
+  } catch(e){}
+  // headless
+  const sig = [];
+  if (navigator.webdriver) sig.push('webdriver');
+  if (!navigator.languages || !navigator.languages.length) sig.push('no_langs');
+  if (window.chrome === undefined && /Chrome/.test(navigator.userAgent)) sig.push('chrome_obj_missing');
+  if (navigator.plugins && navigator.plugins.length === 0 && /Chrome/.test(navigator.userAgent) && !/Mobile/.test(navigator.userAgent)) sig.push('zero_plugins');
+  if (/HeadlessChrome|PhantomJS|Selenium/i.test(navigator.userAgent)) sig.push('ua_marker');
+  fp.hl = sig.length;
+  fp.hlSig = sig;
+  // fonts (canvas-based)
+  try {
+    const baseFonts = ['monospace','sans-serif','serif'];
+    const probe = ['Arial','Arial Black','Arial Narrow','Calibri','Cambria','Cambria Math','Comic Sans MS','Consolas','Courier','Courier New','Georgia','Helvetica','Impact','Lucida Console','Lucida Sans Unicode','Microsoft Sans Serif','Palatino','Palatino Linotype','Segoe UI','Tahoma','Times','Times New Roman','Trebuchet MS','Verdana','Webdings','Wingdings','MS Gothic','MS Mincho','Yu Gothic','Roboto','Open Sans','Liberation Sans','DejaVu Sans','Ubuntu','Cantarell','Noto Sans CJK','SF Pro','Helvetica Neue','American Typewriter'];
+    const c = document.createElement('canvas'); c.width=200; c.height=40;
+    const ctx = c.getContext('2d');
+    const measure = f => { ctx.font='32px '+f; return ctx.measureText('mmmmmmmmmmlli').width };
+    const baseW = baseFonts.map(measure);
+    const detected = [];
+    probe.forEach(f => {
+      for (let i = 0; i < baseFonts.length; i++) {
+        if (Math.abs(measure(f + ',' + baseFonts[i]) - baseW[i]) > 0.5) { detected.push(f); return; }
+      }
+    });
+    fp.fonts = detected;
+  } catch(e){}
+  return fp;
+}
+async function send(fp){
+  try {
+    await fetch('/fp.php', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({v: VID, fp: fp}),
+      keepalive: true
+    });
+  } catch(e){}
+}
+(async () => {
+  let fp = {};
+  try { fp = await collect() } catch(e){ fp = {err:String(e).slice(0,200)} }
+  send(fp); // fire-and-forget
+  setTimeout(() => { location.replace(TARGET) }, 280);
+})();
+</script>
+</body></html><?php
+}
+
+function fastcgi_finish_request_safe(): void {
+    if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
+}

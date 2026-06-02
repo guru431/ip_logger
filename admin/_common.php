@@ -1,0 +1,124 @@
+<?php
+declare(strict_types=1);
+
+require __DIR__ . '/../inc/bootstrap.php';
+
+session_set_cookie_params(['lifetime' => 0, 'httponly' => true, 'secure' => true, 'samesite' => 'Lax']);
+session_name('IPLOGADM');
+session_start();
+
+function csrf_token(): string {
+    if (empty($_SESSION['csrf'])) {
+        $_SESSION['csrf'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf'];
+}
+
+function csrf_field(): string {
+    return '<input type="hidden" name="csrf" value="' . htmlspecialchars(csrf_token(), ENT_QUOTES) . '">';
+}
+
+function csrf_verify(): bool {
+    $t = (string)($_POST['csrf'] ?? '');
+    return $t !== '' && !empty($_SESSION['csrf']) && hash_equals((string)$_SESSION['csrf'], $t);
+}
+
+function admin_auth_or_login(): void {
+    $cfg = $GLOBALS['CFG']['admin'];
+
+    if (($_GET['logout'] ?? '') !== '') {
+        session_destroy();
+        header('Location: /admin/');
+        exit;
+    }
+
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['login'])) {
+        $u = (string)($_POST['user'] ?? '');
+        $p = (string)($_POST['pass'] ?? '');
+        if ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
+            session_regenerate_id(true);
+            $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'ip' => client_ip()];
+            $next = (string)($_POST['next'] ?? '/admin/');
+            if (!preg_match('~^/[^/\\\\]~', $next)) { $next = '/admin/'; }
+            header('Location: ' . $next);
+            exit;
+        }
+        $err = 'Invalid login';
+    } else { $err = ''; }
+
+    if (!empty($_SESSION['admin']) && $_SESSION['admin']['ip'] === client_ip()) return;
+
+    render_login($err);
+    exit;
+}
+
+function render_login(string $err = ''): void {
+    header('Content-Type: text/html; charset=utf-8');
+    $next = htmlspecialchars((string)($_SERVER['REQUEST_URI'] ?? '/admin/'), ENT_QUOTES, 'UTF-8');
+    $err_html = $err ? '<p class="err">' . htmlspecialchars($err) . '</p>' : '';
+    echo <<<HTML
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>ip_logger admin</title>
+<style>body{font:14px system-ui;background:#222;color:#ddd;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+form{background:#333;padding:24px;border-radius:6px;width:300px}
+input{width:100%;padding:8px;margin:6px 0;background:#222;color:#ddd;border:1px solid #555;border-radius:3px;box-sizing:border-box}
+button{width:100%;padding:8px;margin-top:6px;background:#06f;color:#fff;border:0;border-radius:3px;cursor:pointer}
+.err{color:#f55;margin:0 0 8px}h2{margin:0 0 12px}</style>
+</head><body><form method="post"><h2>ip_logger</h2>$err_html
+<input name="user" placeholder="user" autofocus>
+<input name="pass" type="password" placeholder="password">
+<input type="hidden" name="next" value="$next">
+<button name="login" value="1">Login</button></form></body></html>
+HTML;
+}
+
+function header_html(string $title): void {
+    $u = htmlspecialchars((string)($_SESSION['admin']['user'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $t = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
+    header('Content-Type: text/html; charset=utf-8');
+    echo <<<HTML
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>$t — ip_logger</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{font:13px/1.4 system-ui,sans-serif;background:#1c1c1c;color:#e0e0e0;margin:0}
+header{background:#0d0d0d;padding:10px 16px;border-bottom:1px solid #333;display:flex;align-items:center;gap:14px}
+header h1{font-size:14px;margin:0;color:#fff}
+header nav{flex:1;display:flex;gap:14px}
+header a{color:#aaa;text-decoration:none}header a:hover,header a.act{color:#fff}
+header .me{color:#888;font-size:12px}
+main{padding:16px;max-width:1400px;margin:0 auto}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{padding:6px 8px;text-align:left;border-bottom:1px solid #2a2a2a;vertical-align:top}
+th{background:#252525;font-weight:600;color:#aaa;font-size:11px;text-transform:uppercase}
+tr:hover td{background:#222}
+code{background:#000;padding:1px 4px;border-radius:3px;font-size:11px}
+.flag{font-size:14px}
+.kind-pixel{color:#7af}.kind-click{color:#fa7}
+.dim{color:#777}.warn{color:#f80}.bad{color:#f44}
+input,select,button,textarea{background:#252525;color:#e0e0e0;border:1px solid #444;padding:5px 8px;border-radius:3px;font:inherit}
+button,.btn{cursor:pointer;background:#0050a0;border-color:#0050a0;color:#fff}
+button:hover{background:#06c}
+.btn-danger{background:#a00}.btn-danger:hover{background:#c20}
+form.inline{display:inline}
+.toolbar{margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.card{background:#252525;border-radius:4px;padding:12px;margin-bottom:12px}
+a{color:#6cf}
+.url{max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:middle}
+details{margin:4px 0}details summary{cursor:pointer;color:#888}
+pre{background:#000;padding:8px;border-radius:3px;overflow:auto;font-size:11px;max-height:400px}
+.pill{display:inline-block;padding:1px 6px;border-radius:8px;font-size:10px;background:#333;margin:0 3px}
+</style></head><body>
+<header><h1>📡 ip_logger</h1>
+<nav><a href="/admin/">visits</a><a href="/admin/slugs.php">slugs</a></nav>
+<span class="me">$u <a href="?logout=1">[exit]</a></span></header><main>
+HTML;
+}
+
+function footer_html(): void { echo '</main></body></html>'; }
+
+function flag_emoji(?string $cc): string {
+    if (!$cc || strlen($cc) !== 2) return '';
+    $cc = strtoupper($cc);
+    $a = mb_chr(0x1F1E6 + ord($cc[0]) - 65);
+    $b = mb_chr(0x1F1E6 + ord($cc[1]) - 65);
+    return $a . $b;
+}

@@ -1,0 +1,40 @@
+<?php
+declare(strict_types=1);
+
+// Copy to inc/config.php on the production host and fill in real values.
+// inc/config.php is gitignored.
+
+return [
+    'db' => [
+        'host' => '127.0.0.1',
+        'name' => 'ip_logger',
+        'user' => 'iplog',
+        // DB password lives in a separate file so it isn't read by web requests.
+        'pass_file' => '/var/www/ip_logger/.iplog_db_pass',
+    ],
+    'tg' => [
+        'token'   => getenv('IP_LOGGER_TG_TOKEN') ?: '<telegram-bot-token>',
+        'chat_id' => getenv('IP_LOGGER_TG_CHAT') ?: '<telegram-chat-id>',
+    ],
+    'geo' => [
+        'city' => __DIR__ . '/../geoip/dbip-city.mmdb',
+        'asn'  => __DIR__ . '/../geoip/dbip-asn.mmdb',
+    ],
+    'admin' => [
+        'user' => 'admin',
+        // Generate with: php -r 'echo password_hash("your-password", PASSWORD_BCRYPT);'
+        // Never commit a real hash to git — replace on first deploy.
+        'pass_hash' => '<bcrypt-hash>',
+    ],
+    'site' => [
+        'base' => 'https://links.example.com',
+        'tz'   => 'UTC',
+    ],
+    // Reverse proxies whose forwarded IP headers (X-Forwarded-For / X-Real-IP /
+    // CF-Connecting-IP) client_ip() is allowed to trust. For any peer NOT in
+    // this list, REMOTE_ADDR is used as-is (prevents IP spoofing).
+    //
+    // Leave empty for direct connections.
+    'trusted_proxies' => [],
+    'retention_days' => 0,
+];

@@ -1,0 +1,83 @@
+<?php
+declare(strict_types=1);
+require __DIR__ . '/_common.php';
+admin_auth_or_login();
+
+$msg = $err = '';
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    if (!csrf_verify()) {
+        http_response_code(400);
+        $err = 'Invalid CSRF token — reload the page and try again';
+        $action = '';
+    } else {
+    $action = $_POST['action'] ?? '';
+    if ($action === 'create') {
+        $slug = trim((string)($_POST['slug'] ?? ''));
+        $url  = trim((string)($_POST['url']  ?? ''));
+        $label = trim((string)($_POST['label'] ?? ''));
+        if ($slug === '') $slug = generate_slug(6);
+        if (!preg_match('~^[A-Za-z0-9_-]{3,32}$~', $slug)) {
+            $err = 'slug must be 3-32 chars [A-Za-z0-9_-]';
+        } elseif (!safe_url($url)) {
+            $err = 'target URL must be http(s)://...';
+        } else {
+            try {
+                $st = db()->prepare("INSERT INTO slugs (slug, target_url, label) VALUES (?,?,?)");
+                $st->execute([$slug, $url, $label !== '' ? $label : null]);
+                $msg = "Created /$slug → $url";
+            } catch (\PDOException $e) {
+                $err = 'DB error: ' . (str_contains($e->getMessage(), 'Duplicate') ? 'slug already exists' : 'see logs');
+            }
+        }
+    } elseif ($action === 'toggle') {
+        $id = (int)($_POST['id'] ?? 0);
+        db()->prepare("UPDATE slugs SET enabled = 1 - enabled WHERE id = ?")->execute([$id]);
+        $msg = "Toggled #$id";
+    } elseif ($action === 'delete') {
+        $id = (int)($_POST['id'] ?? 0);
+        db()->prepare("DELETE FROM slugs WHERE id = ?")->execute([$id]);
+        $msg = "Deleted #$id";
+    }
+    }
+}
+
+$slugs = db()->query("SELECT * FROM slugs ORDER BY created_at DESC")->fetchAll();
+$base  = $GLOBALS['CFG']['site']['base'];
+
+header_html('slugs');
+?>
+<?php if ($msg): ?><div class="card" style="background:#1c4020"><?= htmlspecialchars($msg) ?></div><?php endif ?>
+<?php if ($err): ?><div class="card" style="background:#402020;color:#faa"><?= htmlspecialchars($err) ?></div><?php endif ?>
+
+<div class="card"><h3 style="margin-top:0">create slug</h3>
+<form method="post" style="display:flex;gap:8px;flex-wrap:wrap">
+  <input type="hidden" name="action" value="create"><?= csrf_field() ?>
+  <input name="slug"  placeholder="slug (empty = random)" size="14">
+  <input name="url"   placeholder="https://target.example/..." style="flex:1;min-width:300px" required>
+  <input name="label" placeholder="label (optional)" size="20">
+  <button>create</button>
+</form></div>
+
+<table>
+<thead><tr><th>slug</th><th>label</th><th>target</th><th>visits</th><th>created</th><th>state</th><th></th></tr></thead><tbody>
+<?php foreach ($slugs as $s):
+  $url_full = $base . '/' . $s['slug'];
+?>
+<tr>
+  <td><a href="<?= htmlspecialchars($url_full) ?>" target="_blank" rel="noreferrer noopener"><code><?= htmlspecialchars($s['slug']) ?></code></a>
+      <button type="button" onclick="navigator.clipboard.writeText('<?= htmlspecialchars($url_full, ENT_QUOTES) ?>')" style="padding:2px 5px;font-size:10px;margin-left:4px">📋</button></td>
+  <td><?= htmlspecialchars((string)$s['label']) ?></td>
+  <td><span class="url" title="<?= htmlspecialchars($s['target_url']) ?>"><?= htmlspecialchars($s['target_url']) ?></span></td>
+  <td><?= (int)$s['visits_count'] ?> · <a href="/admin/?slug=<?= urlencode($s['slug']) ?>&days=0">view</a></td>
+  <td class="dim"><?= htmlspecialchars(substr((string)$s['created_at'], 0, 16)) ?></td>
+  <td><?= $s['enabled'] ? '<span style="color:#5c5">on</span>' : '<span class="dim">off</span>' ?></td>
+  <td>
+    <form class="inline" method="post"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><?= csrf_field() ?><button>toggle</button></form>
+    <form class="inline" method="post" onsubmit="return confirm('delete /<?= htmlspecialchars($s['slug'], ENT_QUOTES) ?>?')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><?= csrf_field() ?><button class="btn-danger">×</button></form>
+  </td>
+</tr>
+<?php endforeach; ?>
+<?php if (!$slugs): ?><tr><td colspan="7" class="dim" style="text-align:center;padding:24px">No slugs yet — create one above</td></tr><?php endif ?>
+</tbody></table>
+<?php footer_html();

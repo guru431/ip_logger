@@ -1,0 +1,6 @@
+vendor/
+geoip/
+.iplog_db_pass
+inc/config.php
+composer.lock
+*.log
