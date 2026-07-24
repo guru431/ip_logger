@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT=/var/www/ip_logger
 ADMIN_USER=${ADMIN_USER:-admin}
-ADMIN_PASS=${ADMIN_PASS:-$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-16)}
+ADMIN_PASS=${ADMIN_PASS:-$(openssl rand -hex 16)}
 
 HASH=$(php -r "echo password_hash(\$argv[1], PASSWORD_BCRYPT);" "$ADMIN_PASS")
 

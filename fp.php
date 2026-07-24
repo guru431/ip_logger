@@ -35,12 +35,28 @@ if (strtotime((string)$visit['ts']) < time() - 300) {
     exit;
 }
 
-if (!empty($visit['fingerprint_id'])) {
-    echo json_encode(['ok' => true, 'note' => 'already_recorded']);
+// Atomically claim the visit under a row lock so that concurrent or retried
+// POSTs for the same visit_id cannot both pass the guard, both INSERT a
+// fingerprint and both send a Telegram follow-up. Only the request that wins
+// the lock (and finds fingerprint_id still NULL) proceeds past the commit.
+$pdo = db();
+$pdo->beginTransaction();
+try {
+    $st = $pdo->prepare("SELECT fingerprint_id FROM visits WHERE id = ? FOR UPDATE");
+    $st->execute([$visit_id]);
+    if (!empty($st->fetchColumn())) {
+        $pdo->commit();
+        echo json_encode(['ok' => true, 'note' => 'already_recorded']);
+        exit;
+    }
+    $fp_id = attach_fingerprint($visit_id, $body['fp']);
+    $pdo->commit();
+} catch (\Throwable $e) {
+    if ($pdo->inTransaction()) $pdo->rollBack();
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'err' => 'db']);
     exit;
 }
-
-$fp_id = attach_fingerprint($visit_id, $body['fp']);
 
 $st = db()->prepare("SELECT * FROM fingerprints WHERE id = ?");
 $st->execute([$fp_id]);

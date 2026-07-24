@@ -1,10 +1,17 @@
 <?php
-// Usage: php set_admin.php <user> <password>
-// Updates /var/www/ip_logger/inc/config.php in-place.
+// Usage: IPLOG_ADMIN_PASS=secret php set_admin.php <user>
+//   (or omit the env var and the password is read interactively from STDIN)
+// The password is NEVER taken as a CLI argument, which would leak it via
+// `ps aux` and shell history. Updates /var/www/ip_logger/inc/config.php in-place.
 $cfgFile = '/var/www/ip_logger/inc/config.php';
 $user = $argv[1] ?? null;
-$pass = $argv[2] ?? null;
-if (!$user || !$pass) { fwrite(STDERR, "usage: set_admin.php <user> <password>\n"); exit(1); }
+if (!$user) { fwrite(STDERR, "usage: IPLOG_ADMIN_PASS=... php set_admin.php <user>\n"); exit(1); }
+$pass = getenv('IPLOG_ADMIN_PASS');
+if ($pass === false || $pass === '') {
+    fwrite(STDERR, "password: ");
+    $pass = rtrim((string)fgets(STDIN), "\r\n");
+}
+if ($pass === '') { fwrite(STDERR, "empty password\n"); exit(1); }
 
 $hash = password_hash($pass, PASSWORD_BCRYPT);
 $src = file_get_contents($cfgFile);

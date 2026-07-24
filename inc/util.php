@@ -71,10 +71,14 @@ function client_ip(): string {
 }
 
 function all_request_headers(): array {
+    // Never capture credential-bearing headers: they would be persisted in the
+    // DB (visits.headers_json) and could leak secrets sent to the endpoint.
+    static $deny = ['cookie' => 1, 'authorization' => 1, 'proxy-authorization' => 1];
     $h = [];
     foreach ($_SERVER as $k => $v) {
         if (strncmp($k, 'HTTP_', 5) === 0) {
             $name = strtolower(str_replace('_', '-', substr($k, 5)));
+            if (isset($deny[$name])) continue;
             $h[$name] = (string)$v;
         }
     }
