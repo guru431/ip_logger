@@ -8,6 +8,8 @@ LOG_TAG="ip_logger_mmdb"
 
 cd "$GEO_DIR"
 
+# city and asn are independent downloads: a failed one must not skip the other.
+failed=0
 for kind in city asn; do
     url="https://download.db-ip.com/free/dbip-${kind}-lite-${M}.mmdb.gz"
     tmp="${GEO_DIR}/dbip-${kind}.mmdb.tmp.$$"
@@ -22,11 +24,12 @@ for kind in city asn; do
         else
             rm -f "$tmp"
             logger -t "$LOG_TAG" "empty ${kind}"
-            exit 1
+            failed=1
         fi
     else
         rm -f "$tmp"
         logger -t "$LOG_TAG" "fail ${kind} $url"
-        exit 1
+        failed=1
     fi
 done
+exit $failed

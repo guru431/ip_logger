@@ -50,10 +50,11 @@ function handle_pixel(string $path, string $qs): void {
 
     $id = insert_visit($visit);
 
-    tg_send(format_visit_message($visit));
-
+    // Respond first: tg_send() can block for up to 6 s when Telegram is slow.
     serve_pixel($path);
     fastcgi_finish_request_safe();
+
+    tg_send(format_visit_message($visit));
 }
 
 function handle_click(string $slug, string $qs): void {
@@ -89,14 +90,18 @@ function handle_click(string $slug, string $qs): void {
     $id = insert_visit($visit);
     increment_slug_visits((int)$row['id']);
 
-    tg_send(format_visit_message($visit, $row));
-
     serve_click_html($id, $row['target_url']);
+    fastcgi_finish_request_safe();
+
+    tg_send(format_visit_message($visit, $row));
 }
 
 function serve_pixel(string $path): void {
+    // Only image files may come from disk: /index.php is a pixel URL too,
+    // and reading it here would serve the raw PHP source.
     $local = __DIR__ . '/' . basename($path);
-    $bin = (is_file($local) && filesize($local) > 0) ? (string)file_get_contents($local) : transparent_gif();
+    $is_image = preg_match('~\.(gif|png|jpe?g|webp)$~i', $local) === 1;
+    $bin = ($is_image && is_file($local) && filesize($local) > 0) ? (string)file_get_contents($local) : transparent_gif();
 
     header('Content-Type: image/gif');
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
@@ -118,7 +123,8 @@ function serve_click_html(int $visit_id, string $target): void {
     header('Accept-CH: Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-Mobile, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform');
     header('Permissions-Policy: ch-ua-platform-version=*, ch-ua-arch=*, ch-ua-bitness=*, ch-ua-model=*, ch-ua-mobile=*, ch-ua-full-version-list=*, ch-ua-platform=*');
     $vid = (int)$visit_id;
-    $target_js = json_encode($target);
+    // JSON_HEX_*: a "</script>" inside the URL must not close the script tag.
+    $target_js = json_encode($target, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $target_safe = htmlspecialchars($target, ENT_QUOTES | ENT_HTML5, 'UTF-8');
     ?><!DOCTYPE html>
 <html lang="en"><head>

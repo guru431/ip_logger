@@ -1,17 +1,25 @@
 #!/bin/bash
-# One-shot setup: generate admin password, hash it, write into config.php,
-# fix permissions, init DB schema. Idempotent.
+# Setup and post-deploy step: fix permissions, init DB schema. The admin
+# password is set only on first install (config.php still holds the
+# '<bcrypt-hash>' placeholder) or when ADMIN_PASS=... is passed, so re-running
+# after a code deploy keeps the current password. Idempotent.
 set -euo pipefail
 
 ROOT=/var/www/ip_logger
 ADMIN_USER=${ADMIN_USER:-admin}
-ADMIN_PASS=${ADMIN_PASS:-$(openssl rand -hex 16)}
+ADMIN_PASS=${ADMIN_PASS:-}
 
-HASH=$(php -r "echo password_hash(\$argv[1], PASSWORD_BCRYPT);" "$ADMIN_PASS")
+if [ -z "$ADMIN_PASS" ] && grep -qF "'<bcrypt-hash>'" "$ROOT/inc/config.php"; then
+    ADMIN_PASS=$(openssl rand -hex 16)
+fi
 
-# Write hash via PHP (handles shell-unsafe characters cleanly).
-# Source uses single-quoted PHP strings, so match those.
-ROOT="$ROOT" HASH="$HASH" ADMIN_USER="$ADMIN_USER" php -r '
+if [ -n "$ADMIN_PASS" ]; then
+    # Via env, not argv: argv is visible to every local user in `ps`.
+    HASH=$(ADMIN_PASS="$ADMIN_PASS" php -r 'echo password_hash(getenv("ADMIN_PASS"), PASSWORD_BCRYPT);')
+
+    # Write hash via PHP (handles shell-unsafe characters cleanly).
+    # Source uses single-quoted PHP strings, so match those.
+    ROOT="$ROOT" HASH="$HASH" ADMIN_USER="$ADMIN_USER" php -r '
 $f = getenv("ROOT") . "/inc/config.php";
 $c = file_get_contents($f);
 $hash = getenv("HASH");
@@ -35,6 +43,7 @@ if (strpos($c, $hash) === false) { fwrite(STDERR, "ERROR: hash not written\n"); 
 file_put_contents($f, $c);
 echo "config.php updated (hash len=" . strlen($hash) . ")\n";
 '
+fi
 
 # permissions
 chown -R www-data:www-data "$ROOT"
@@ -48,8 +57,12 @@ chmod o+x /var/www "$ROOT"
 # init schema
 sudo -u www-data php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
 
-echo "============================================"
-echo "ADMIN URL:  https://links.example.com/admin/"
-echo "USER:       $ADMIN_USER"
-echo "PASSWORD:   $ADMIN_PASS"
-echo "============================================"
+if [ -n "$ADMIN_PASS" ]; then
+    echo "============================================"
+    echo "ADMIN URL:  https://links.example.com/admin/"
+    echo "USER:       $ADMIN_USER"
+    echo "PASSWORD:   $ADMIN_PASS"
+    echo "============================================"
+else
+    echo "admin password unchanged (pass ADMIN_PASS=... to set a new one)"
+fi

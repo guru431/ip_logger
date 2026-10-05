@@ -23,6 +23,26 @@ function csrf_verify(): bool {
     return $t !== '' && !empty($_SESSION['csrf']) && hash_equals((string)$_SESSION['csrf'], $t);
 }
 
+// Brute-force guard: after LOGIN_MAX_FAILS failed logins from one IP, further
+// attempts are refused until LOGIN_LOCK_SEC pass since the last failure.
+// Kept in a temp file, not the session — an attacker simply drops the cookie.
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_SEC  = 900;
+
+function login_fails_file(): string {
+    return sys_get_temp_dir() . '/iplog_login_' . md5(client_ip());
+}
+
+function login_fails(): int {
+    $d = json_decode((string)@file_get_contents(login_fails_file()), true);
+    if (!is_array($d) || time() - (int)($d['t'] ?? 0) >= LOGIN_LOCK_SEC) return 0;
+    return (int)($d['n'] ?? 0);
+}
+
+function login_fail_record(): void {
+    @file_put_contents(login_fails_file(), json_encode(['n' => login_fails() + 1, 't' => time()]), LOCK_EX);
+}
+
 function admin_auth_or_login(): void {
     $cfg = $GLOBALS['CFG']['admin'];
 
@@ -35,15 +55,24 @@ function admin_auth_or_login(): void {
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['login'])) {
         $u = (string)($_POST['user'] ?? '');
         $p = (string)($_POST['pass'] ?? '');
-        if ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
+        if (!csrf_verify()) {
+            http_response_code(400);
+            $err = 'Session expired — try again';
+        } elseif (login_fails() >= LOGIN_MAX_FAILS) {
+            http_response_code(429);
+            $err = 'Too many failed logins — try again later';
+        } elseif ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
+            @unlink(login_fails_file());
             session_regenerate_id(true);
             $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'ip' => client_ip()];
             $next = (string)($_POST['next'] ?? '/admin/');
             if (!preg_match('~^/[^/\\\\]~', $next)) { $next = '/admin/'; }
             header('Location: ' . $next);
             exit;
+        } else {
+            login_fail_record();
+            $err = 'Invalid login';
         }
-        $err = 'Invalid login';
     } else { $err = ''; }
 
     if (!empty($_SESSION['admin']) && $_SESSION['admin']['ip'] === client_ip()) return;
@@ -56,6 +85,7 @@ function render_login(string $err = ''): void {
     header('Content-Type: text/html; charset=utf-8');
     $next = htmlspecialchars((string)($_SERVER['REQUEST_URI'] ?? '/admin/'), ENT_QUOTES, 'UTF-8');
     $err_html = $err ? '<p class="err">' . htmlspecialchars($err) . '</p>' : '';
+    $csrf = csrf_field();
     echo <<<HTML
 <!DOCTYPE html><html><head><meta charset="utf-8"><title>ip_logger admin</title>
 <style>body{font:14px system-ui;background:#222;color:#ddd;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
@@ -66,7 +96,7 @@ button{width:100%;padding:8px;margin-top:6px;background:#06f;color:#fff;border:0
 </head><body><form method="post"><h2>ip_logger</h2>$err_html
 <input name="user" placeholder="user" autofocus>
 <input name="pass" type="password" placeholder="password">
-<input type="hidden" name="next" value="$next">
+<input type="hidden" name="next" value="$next">$csrf
 <button name="login" value="1">Login</button></form></body></html>
 HTML;
 }

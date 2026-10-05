@@ -30,14 +30,18 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 $err = 'DB error: ' . (str_contains($e->getMessage(), 'Duplicate') ? 'slug already exists' : 'see logs');
             }
         }
-    } elseif ($action === 'toggle') {
-        $id = (int)($_POST['id'] ?? 0);
-        db()->prepare("UPDATE slugs SET enabled = 1 - enabled WHERE id = ?")->execute([$id]);
-        $msg = "Toggled #$id";
-    } elseif ($action === 'delete') {
-        $id = (int)($_POST['id'] ?? 0);
-        db()->prepare("DELETE FROM slugs WHERE id = ?")->execute([$id]);
-        $msg = "Deleted #$id";
+    } elseif ($action === 'toggle' || $action === 'delete') {
+        // Same guard as visit.php: rejects empty, non-numeric and array ids.
+        $id = filter_input(INPUT_POST, 'id', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (!$id) {
+            $err = 'bad id';
+        } elseif ($action === 'toggle') {
+            db()->prepare("UPDATE slugs SET enabled = 1 - enabled WHERE id = ?")->execute([$id]);
+            $msg = "Toggled #$id";
+        } else {
+            db()->prepare("DELETE FROM slugs WHERE id = ?")->execute([$id]);
+            $msg = "Deleted #$id";
+        }
     }
     }
 }

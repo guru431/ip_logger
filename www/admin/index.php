@@ -65,7 +65,7 @@ header_html('visits');
   $os    = $r['os']     ?: '';
   $fpsig = $r['headless_score']    ? '<span class="warn">⚠️hl=' . (int)$r['headless_score'] . '</span>' : '';
   if ($r['fingerprint_id'])      $fpsig .= ' ✓';
-  if ($r['canvas_hash'])         $fpsig .= ' <code>' . substr($r['canvas_hash'], 0, 6) . '</code>';
+  if ($r['canvas_hash'])         $fpsig .= ' <code>' . htmlspecialchars(substr((string)$r['canvas_hash'], 0, 6), ENT_QUOTES) . '</code>';
 ?>
 <tr>
   <td class="dim"><?= $tsHm ?></td>

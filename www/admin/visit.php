@@ -28,7 +28,7 @@ header_html("visit #$id");
 <tr><th>kind</th><td><span class="kind-<?= $r['kind'] ?>"><?= $r['kind'] ?></span></td></tr>
 <?php if ($r['slug']): ?><tr><th>slug</th><td><code><?= htmlspecialchars($r['slug']) ?></code></td></tr><?php endif ?>
 <tr><th>path</th><td><code><?= htmlspecialchars((string)$r['request_path']) ?></code><?php if ($r['query_string']): ?><span class="dim">?<?= htmlspecialchars($r['query_string']) ?></span><?php endif ?></td></tr>
-<?php if ($r['target_url']): ?><tr><th>target</th><td><a href="<?= htmlspecialchars($r['target_url']) ?>" target="_blank" rel="noreferrer noopener"><?= htmlspecialchars($r['target_url']) ?></a></td></tr><?php endif ?>
+<?php if ($r['target_url']): ?><tr><th>target</th><td><?php if (safe_url((string)$r['target_url'])): ?><a href="<?= htmlspecialchars($r['target_url']) ?>" target="_blank" rel="noreferrer noopener"><?= htmlspecialchars($r['target_url']) ?></a><?php else: ?><?= htmlspecialchars((string)$r['target_url']) ?><?php endif ?></td></tr><?php endif ?>
 <tr><th>ip</th><td><code><?= htmlspecialchars((string)$r['ip_str']) ?></code><?= $r['is_proxy'] ? ' <span class="warn">⚠ proxy headers</span>' : '' ?></td></tr>
 <?php if ($r['forwarded_for']): ?><tr><th>x-forwarded-for</th><td><code><?= htmlspecialchars((string)$r['forwarded_for']) ?></code></td></tr><?php endif ?>
 <tr><th>geo</th><td><?= flag_emoji($r['country_code']) ?> <?= htmlspecialchars((string)$r['country_name']) ?>,

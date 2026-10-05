@@ -135,11 +135,15 @@ function insert_visit(array $v): int {
 }
 
 function attach_fingerprint(int $visit_id, array $fp): int {
+    // Hashes come from an unauthenticated POST: accept hex only (the admin
+    // panel prints them) and cut to the CHAR(16) columns — the client sends
+    // 32 chars, which strict-mode MariaDB rejects as "Data too long".
+    $hex = fn($v) => is_string($v) && preg_match('~^[0-9a-f]{8,64}$~', $v) ? substr($v, 0, 16) : null;
     $cols = [
         'visit_id'         => $visit_id,
-        'canvas_hash'      => $fp['canvas']      ?? null,
-        'webgl_hash'       => $fp['webglHash']   ?? null,
-        'audio_hash'       => $fp['audio']       ?? null,
+        'canvas_hash'      => $hex($fp['canvas']    ?? null),
+        'webgl_hash'       => $hex($fp['webglHash'] ?? null),
+        'audio_hash'       => $hex($fp['audio']     ?? null),
         'timezone'         => $fp['tz']          ?? null,
         'timezone_offset'  => $fp['tzOff']       ?? null,
         'screen_w'         => $fp['scr'][0]      ?? null,
