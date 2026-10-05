@@ -1,0 +1,2 @@
+# Всё исполняется на debian — скрипты только с LF: CRLF ломает shebang.
+*.sh            text eol=lf

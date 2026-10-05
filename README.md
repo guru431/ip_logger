@@ -120,4 +120,4 @@ Follow-up при получении fingerprint:
 
 ## Что НЕ в git
 
-`vendor/`, `geoip/`, `inc/config.php` (содержит хеш пароля), `.iplog_db_pass`, `composer.lock` — см. `.gitignore`.
+`vendor/`, `geoip/`, `inc/config.php` (содержит хеш пароля), `.iplog_db_pass`, `composer.lock` — см. `www/.gitignore`.
