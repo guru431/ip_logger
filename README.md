@@ -25,6 +25,8 @@ Tracking pixel and click tracker for self-hosted deployments.
 ```
 /var/www/ip_logger/                 (production, owner www-data)
 ├── i.gif                           1×1 transparent GIF89a
+├── favicon.ico                     тот же GIF: браузеры сами просят /favicon.ico, визит не пишется
+├── composer.json                   зависимости для vendor/ (geoip2)
 ├── index.php                       роутер: pixel | click
 ├── fp.php                          POST-приёмник JS fingerprint
 ├── robots.txt                      Disallow: /
@@ -61,10 +63,11 @@ Tracking pixel and click tracker for self-hosted deployments.
 
 ## Схема БД
 
-3 таблицы (см. `inc/db.php` → `db_init_schema()`):
+4 таблицы (см. `inc/db.php` → `db_init_schema()`):
 - `slugs` — slug → target_url (label, enabled, expires_at, visits_count)
 - `visits` — каждый запрос: kind=pixel|click, IP, гео, ASN, парсенный UA, headers JSON
 - `fingerprints` — данные с клиента: canvas/webgl/audio hash, шрифты, screen, tz, headless score
+- `login_fails` — счётчик попыток входа в админку по IP
 
 ## Создание slug-а
 
@@ -94,7 +97,9 @@ https://links.example.com/promo1
 - `.iplog_db_pass` — chmod 600, owner www-data — пароль `iplog` к MariaDB
 - DB пользователь `iplog` имеет права только на `ip_logger.*`
 - `<DirectoryMatch>` блокирует прямой HTTP-доступ к `inc/`, `geoip/`, `vendor/`, `lib/`
-- Админка: bcrypt + session, IP-binding (привязка к IP при login)
+- Админка: bcrypt + session, IP-binding (привязка к IP при login), CSRF-токен на всех POST,
+  выход — тоже POST. После 5 неудачных входов с IP — блокировка на 15 мин (`login_fails`);
+  снять раньше — `DELETE FROM login_fails`
 - `robots.txt: Disallow /`
 
 ## TG-нотификации

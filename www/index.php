@@ -99,11 +99,17 @@ function handle_click(string $slug, string $qs): void {
 function serve_pixel(string $path): void {
     // Only image files may come from disk: /index.php is a pixel URL too,
     // and reading it here would serve the raw PHP source.
+    static $types = ['gif' => 'image/gif', 'png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp'];
     $local = __DIR__ . '/' . basename($path);
-    $is_image = preg_match('~\.(gif|png|jpe?g|webp)$~i', $local) === 1;
-    $bin = ($is_image && is_file($local) && filesize($local) > 0) ? (string)file_get_contents($local) : transparent_gif();
+    $type = $types[strtolower(pathinfo($local, PATHINFO_EXTENSION))] ?? null;
+    if ($type !== null && is_file($local) && filesize($local) > 0) {
+        $bin = (string)file_get_contents($local);
+    } else {
+        $bin = transparent_gif();
+        $type = 'image/gif';
+    }
 
-    header('Content-Type: image/gif');
+    header('Content-Type: ' . $type);
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     header('Pragma: no-cache');
     header('Expires: Thu, 01 Jan 1970 00:00:00 GMT');

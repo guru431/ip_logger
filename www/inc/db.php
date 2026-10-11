@@ -97,6 +97,12 @@ CREATE TABLE IF NOT EXISTS fingerprints (
     INDEX idx_visit (visit_id),
     INDEX idx_canvas (canvas_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS login_fails (
+    ip VARBINARY(16) NOT NULL PRIMARY KEY,
+    n INT UNSIGNED NOT NULL,
+    t INT UNSIGNED NOT NULL
+) ENGINE=InnoDB;
 SQL;
     $pdo = db();
     foreach (preg_split('/;\s*\n/', trim($sql)) as $stmt) {

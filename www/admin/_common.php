@@ -25,29 +25,42 @@ function csrf_verify(): bool {
 
 // Brute-force guard: after LOGIN_MAX_FAILS failed logins from one IP, further
 // attempts are refused until LOGIN_LOCK_SEC pass since the last failure.
-// Kept in a temp file, not the session — an attacker simply drops the cookie.
+// Kept in the DB: not the session (an attacker simply drops the cookie) and
+// not /tmp (php-fpm shares it with local users, who could plant a symlink
+// at a predictable file name).
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_SEC  = 900;
 
-function login_fails_file(): string {
-    return sys_get_temp_dir() . '/iplog_login_' . md5(client_ip());
+// Takes an attempt slot BEFORE the password is checked. The slot is a single
+// conditional UPDATE, so parallel requests cannot all slip under the limit.
+function login_attempt_allowed(): bool {
+    $ip = ip_to_binary(client_ip());
+    // Create the counter, or zero it once the lock has expired.
+    db()->prepare(
+        "INSERT INTO login_fails (ip, n, t) VALUES (?, 0, UNIX_TIMESTAMP())
+         ON DUPLICATE KEY UPDATE n = IF(UNIX_TIMESTAMP() - t >= ?, 0, n)"
+    )->execute([$ip, LOGIN_LOCK_SEC]);
+    $st = db()->prepare("UPDATE login_fails SET n = n + 1, t = UNIX_TIMESTAMP() WHERE ip = ? AND n < ?");
+    $st->execute([$ip, LOGIN_MAX_FAILS]);
+    return $st->rowCount() === 1;
 }
 
-function login_fails(): int {
-    $d = json_decode((string)@file_get_contents(login_fails_file()), true);
-    if (!is_array($d) || time() - (int)($d['t'] ?? 0) >= LOGIN_LOCK_SEC) return 0;
-    return (int)($d['n'] ?? 0);
-}
-
-function login_fail_record(): void {
-    @file_put_contents(login_fails_file(), json_encode(['n' => login_fails() + 1, 't' => time()]), LOCK_EX);
+function login_fails_reset(): void {
+    db()->prepare("DELETE FROM login_fails WHERE ip = ?")->execute([ip_to_binary(client_ip())]);
 }
 
 function admin_auth_or_login(): void {
     $cfg = $GLOBALS['CFG']['admin'];
 
-    if (($_GET['logout'] ?? '') !== '') {
-        session_destroy();
+    // POST with the CSRF token: a foreign page must not log the admin out.
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['logout'])) {
+        if (csrf_verify()) {
+            $_SESSION = [];
+            $p = session_get_cookie_params();
+            unset($p['lifetime']);   // not a setcookie() option
+            setcookie(session_name(), '', ['expires' => 1] + $p);
+            session_destroy();
+        }
         header('Location: /admin/');
         exit;
     }
@@ -58,11 +71,11 @@ function admin_auth_or_login(): void {
         if (!csrf_verify()) {
             http_response_code(400);
             $err = 'Session expired — try again';
-        } elseif (login_fails() >= LOGIN_MAX_FAILS) {
+        } elseif (!login_attempt_allowed()) {
             http_response_code(429);
             $err = 'Too many failed logins — try again later';
         } elseif ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
-            @unlink(login_fails_file());
+            login_fails_reset();
             session_regenerate_id(true);
             $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'ip' => client_ip()];
             $next = (string)($_POST['next'] ?? '/admin/');
@@ -70,7 +83,6 @@ function admin_auth_or_login(): void {
             header('Location: ' . $next);
             exit;
         } else {
-            login_fail_record();
             $err = 'Invalid login';
         }
     } else { $err = ''; }
@@ -104,6 +116,7 @@ HTML;
 function header_html(string $title): void {
     $u = htmlspecialchars((string)($_SESSION['admin']['user'] ?? ''), ENT_QUOTES, 'UTF-8');
     $t = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
+    $csrf = csrf_field();
     header('Content-Type: text/html; charset=utf-8');
     echo <<<HTML
 <!DOCTYPE html><html><head><meta charset="utf-8"><title>$t — ip_logger</title>
@@ -115,6 +128,7 @@ header h1{font-size:14px;margin:0;color:#fff}
 header nav{flex:1;display:flex;gap:14px}
 header a{color:#aaa;text-decoration:none}header a:hover,header a.act{color:#fff}
 header .me{color:#888;font-size:12px}
+header .link{background:none;border:0;padding:0;color:#aaa;font:inherit}header .link:hover{background:none;color:#fff}
 main{padding:16px;max-width:1400px;margin:0 auto}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{padding:6px 8px;text-align:left;border-bottom:1px solid #2a2a2a;vertical-align:top}
@@ -139,7 +153,7 @@ pre{background:#000;padding:8px;border-radius:3px;overflow:auto;font-size:11px;m
 </style></head><body>
 <header><h1>📡 ip_logger</h1>
 <nav><a href="/admin/">visits</a><a href="/admin/slugs.php">slugs</a></nav>
-<span class="me">$u <a href="?logout=1">[exit]</a></span></header><main>
+<span class="me">$u <form class="inline" method="post" action="/admin/"><input type="hidden" name="logout" value="1">$csrf<button class="link">[exit]</button></form></span></header><main>
 HTML;
 }
 

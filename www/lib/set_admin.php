@@ -47,6 +47,18 @@ $out = preg_replace_callback(
 if ($cnt1 !== 1) { fwrite(STDERR, "ERROR: pass_hash not replaced (matches=$cnt1)\n"); exit(2); }
 if ($cnt2 !== 1) { fwrite(STDERR, "ERROR: admin user not replaced (matches=$cnt2)\n"); exit(3); }
 
-if (file_put_contents($cfgFile, $out) === false) { fwrite(STDERR, "cannot write $cfgFile\n"); exit(1); }
+// Write a temp file next to config.php and rename it over: an interrupted
+// write must not leave the site with a truncated config. The new file keeps
+// the old owner and mode (www-data, 600) — this script usually runs as root.
+umask(077);
+$tmp = $cfgFile . '.tmp';
+if (file_put_contents($tmp, $out) === false
+    || !chown($tmp, fileowner($cfgFile)) || !chgrp($tmp, filegroup($cfgFile))
+    || !chmod($tmp, fileperms($cfgFile) & 0777)
+    || !rename($tmp, $cfgFile)) {
+    @unlink($tmp);
+    fwrite(STDERR, "cannot write $cfgFile\n");
+    exit(1);
+}
 
 echo "OK: admin=$user pass set, hash=" . substr($hash, 0, 18) . "...\n";
