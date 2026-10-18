@@ -24,12 +24,16 @@ if (!is_array($body) || empty($body['v']) || empty($body['fp']) || !is_array($bo
 $visit_id = (int)$body['v'];
 if ($visit_id <= 0) { http_response_code(400); echo '{"ok":false}'; exit; }
 
-$st = db()->prepare("SELECT id, ts, fingerprint_id FROM visits WHERE id = ? AND kind = 'click'");
+// Compute the visit age inside MySQL (ts vs NOW() in the same session tz) so the
+// 300 s window does not depend on PHP's date_default_timezone_set matching the
+// MySQL session timezone — a mismatch would shift the window and silently expire
+// or accept every POST.
+$st = db()->prepare("SELECT id, TIMESTAMPDIFF(SECOND, ts, NOW()) AS age, fingerprint_id FROM visits WHERE id = ? AND kind = 'click'");
 $st->execute([$visit_id]);
 $visit = $st->fetch();
 if (!$visit) { http_response_code(404); echo '{"ok":false}'; exit; }
 
-if (strtotime((string)$visit['ts']) < time() - 300) {
+if ((int)$visit['age'] > 300) {
     http_response_code(409);
     echo json_encode(['ok' => false, 'err' => 'expired']);
     exit;

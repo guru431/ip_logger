@@ -89,7 +89,6 @@ CREATE TABLE IF NOT EXISTS fingerprints (
     touch_points INT DEFAULT NULL,
     cookies_enabled TINYINT(1) DEFAULT NULL,
     do_not_track VARCHAR(8) DEFAULT NULL,
-    webrtc_local_ips VARCHAR(255) DEFAULT NULL,
     headless_score TINYINT DEFAULT NULL,
     headless_signals TEXT,
     raw_json JSON,
@@ -127,6 +126,16 @@ function increment_slug_visits(int $id): void {
 }
 
 function insert_visit(array $v): int {
+    // Length-limited VARCHAR columns fed from attacker-controlled headers and
+    // the query string. Strict-mode MariaDB rejects over-long values with
+    // "Data too long" (→ uncaught PDOException → HTTP 500, so a legit click
+    // with long UTM params loses its redirect), so cut to the schema sizes.
+    static $maxlen = ['forwarded_for' => 255, 'accept_lang' => 255, 'request_path' => 255, 'query_string' => 512];
+    foreach ($maxlen as $c => $n) {
+        if (isset($v[$c]) && is_string($v[$c]) && mb_strlen($v[$c], 'UTF-8') > $n) {
+            $v[$c] = mb_substr($v[$c], 0, $n, 'UTF-8');
+        }
+    }
     $cols = [
         'kind', 'slug', 'target_url', 'ip', 'ip_str', 'forwarded_for', 'user_agent',
         'accept_lang', 'referer', 'request_path', 'query_string', 'headers_json',
@@ -145,31 +154,46 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     // panel prints them) and cut to the CHAR(16) columns — the client sends
     // 32 chars, which strict-mode MariaDB rejects as "Data too long".
     $hex = fn($v) => is_string($v) && preg_match('~^[0-9a-f]{8,64}$~', $v) ? substr($v, 0, 16) : null;
+    // Numeric fields come from the same unauthenticated POST and feed INT/DECIMAL
+    // columns. A non-numeric value ("Incorrect integer value") or one past the
+    // column range ("Out of range") makes strict-mode MariaDB abort the whole
+    // INSERT — fingerprint and Telegram follow-up lost, client gets 500. Coerce
+    // to null when non-numeric, clamp to the signed column range otherwise.
+    $int = function ($v, int $min, int $max) {
+        if (!is_numeric($v)) return null;
+        $n = (int)$v;
+        return $n < $min ? $min : ($n > $max ? $max : $n);
+    };
+    $dec = function ($v, float $max) {
+        if (!is_numeric($v) || (float)$v < 0) return null;
+        return min((float)$v, $max);
+    };
+    $I32 = 2147483647;
+    $scr = (isset($fp['scr']) && is_array($fp['scr'])) ? $fp['scr'] : [];
     $cols = [
         'visit_id'         => $visit_id,
         'canvas_hash'      => $hex($fp['canvas']    ?? null),
         'webgl_hash'       => $hex($fp['webglHash'] ?? null),
         'audio_hash'       => $hex($fp['audio']     ?? null),
-        'timezone'         => $fp['tz']          ?? null,
-        'timezone_offset'  => $fp['tzOff']       ?? null,
-        'screen_w'         => $fp['scr'][0]      ?? null,
-        'screen_h'         => $fp['scr'][1]      ?? null,
-        'avail_w'          => $fp['scr'][2]      ?? null,
-        'avail_h'          => $fp['scr'][3]      ?? null,
-        'color_depth'      => $fp['scr'][4]      ?? null,
-        'pixel_ratio'      => $fp['dpr']         ?? null,
-        'cpu_cores'        => $fp['cores']       ?? null,
-        'memory_gb'        => $fp['mem']         ?? null,
-        'platform'         => $fp['plat']        ?? null,
+        'timezone'         => isset($fp['tz']) ? substr((string)$fp['tz'], 0, 64) : null,
+        'timezone_offset'  => $int($fp['tzOff'] ?? null, -$I32, $I32),
+        'screen_w'         => $int($scr[0] ?? null, 0, $I32),
+        'screen_h'         => $int($scr[1] ?? null, 0, $I32),
+        'avail_w'          => $int($scr[2] ?? null, 0, $I32),
+        'avail_h'          => $int($scr[3] ?? null, 0, $I32),
+        'color_depth'      => $int($scr[4] ?? null, 0, $I32),
+        'pixel_ratio'      => $dec($fp['dpr'] ?? null, 999.99),
+        'cpu_cores'        => $int($fp['cores'] ?? null, 0, $I32),
+        'memory_gb'        => $dec($fp['mem'] ?? null, 999.9),
+        'platform'         => isset($fp['plat']) ? substr((string)$fp['plat'], 0, 64) : null,
         'languages'        => isset($fp['langs']) ? substr(is_array($fp['langs']) ? implode(',', $fp['langs']) : (string)$fp['langs'], 0, 255) : null,
-        'webgl_vendor'     => $fp['gpu'][0]      ?? null,
-        'webgl_renderer'   => $fp['gpu'][1]      ?? null,
+        'webgl_vendor'     => isset($fp['gpu'][0]) ? substr((string)$fp['gpu'][0], 0, 120) : null,
+        'webgl_renderer'   => isset($fp['gpu'][1]) ? substr((string)$fp['gpu'][1], 0, 255) : null,
         'fonts'            => isset($fp['fonts']) ? (is_array($fp['fonts']) ? implode(',', $fp['fonts']) : (string)$fp['fonts']) : null,
-        'touch_points'     => $fp['touch']       ?? null,
+        'touch_points'     => $int($fp['touch'] ?? null, 0, $I32),
         'cookies_enabled'  => isset($fp['cookies']) ? (int)(bool)$fp['cookies'] : null,
         'do_not_track'     => isset($fp['dnt']) ? substr((string)$fp['dnt'], 0, 8) : null,
-        'webrtc_local_ips' => isset($fp['rtc']) ? substr(is_array($fp['rtc']) ? implode(',', $fp['rtc']) : (string)$fp['rtc'], 0, 255) : null,
-        'headless_score'   => $fp['hl']          ?? null,
+        'headless_score'   => $int($fp['hl'] ?? null, 0, 127),
         'headless_signals' => isset($fp['hlSig']) ? (is_array($fp['hlSig']) ? implode(',', $fp['hlSig']) : (string)$fp['hlSig']) : null,
         'raw_json'         => json_encode($fp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
     ];

@@ -12,7 +12,7 @@ $st = db()->prepare(
     "SELECT v.*, f.canvas_hash, f.webgl_renderer, f.webgl_vendor, f.audio_hash,
             f.timezone, f.timezone_offset, f.screen_w, f.screen_h, f.avail_w, f.avail_h,
             f.color_depth, f.pixel_ratio, f.cpu_cores, f.memory_gb, f.platform, f.languages,
-            f.fonts, f.touch_points, f.cookies_enabled, f.do_not_track, f.webrtc_local_ips,
+            f.fonts, f.touch_points, f.cookies_enabled, f.do_not_track,
             f.headless_score, f.headless_signals, f.raw_json AS fp_raw
      FROM visits v LEFT JOIN fingerprints f ON f.id = v.fingerprint_id
      WHERE v.id = ?"
@@ -54,7 +54,6 @@ header_html("visit #$id");
 <tr><th>tz</th><td><?= htmlspecialchars((string)$r['timezone']) ?> (offset <?= (int)$r['timezone_offset'] ?>)</td></tr>
 <tr><th>touch</th><td><?= (int)$r['touch_points'] ?></td></tr>
 <tr><th>cookies/dnt</th><td>cookies=<?= $r['cookies_enabled'] ? '✓' : '✗' ?> · dnt=<?= htmlspecialchars((string)$r['do_not_track']) ?></td></tr>
-<tr><th>WebRTC IPs</th><td><?= htmlspecialchars((string)$r['webrtc_local_ips']) ?: '<span class="dim">-</span>' ?></td></tr>
 <tr><th>headless</th><td><?php if ($r['headless_score']): ?><span class="warn">score=<?= (int)$r['headless_score'] ?></span><?php else: ?><span class="dim">0 (none)</span><?php endif ?> <span class="dim"><?= htmlspecialchars((string)$r['headless_signals']) ?></span></td></tr>
 <tr><th>fonts</th><td><?php
   $fa = explode(',', (string)$r['fonts']);

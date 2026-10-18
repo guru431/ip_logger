@@ -155,7 +155,6 @@ function format_fingerprint_followup(int $visit_id, array $fp_row, array $hdrs =
     if (!empty($fp_row['timezone']))   $bits[] = '🕒 tz=' . tg_escape($fp_row['timezone']);
     if (!empty($fp_row['screen_w']))   $bits[] = '🖥 ' . $fp_row['screen_w'] . 'x' . $fp_row['screen_h'] . ($fp_row['pixel_ratio'] ? '@' . $fp_row['pixel_ratio'] : '');
     if (!empty($fp_row['webgl_renderer'])) $bits[] = '🎮 ' . tg_escape($fp_row['webgl_renderer']);
-    if (!empty($fp_row['webrtc_local_ips'])) $bits[] = '📶 RTC ' . tg_escape($fp_row['webrtc_local_ips']);
     if (!empty($fp_row['platform']))   $bits[] = 'plat=' . tg_escape($fp_row['platform']);
     if ($fp_row['cpu_cores'])          $bits[] = 'cores=' . $fp_row['cpu_cores'];
     if ($fp_row['memory_gb'])          $bits[] = 'mem=' . $fp_row['memory_gb'] . 'g';
