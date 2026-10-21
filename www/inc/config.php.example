@@ -36,5 +36,11 @@ return [
     //
     // Leave empty for direct connections.
     'trusted_proxies' => [],
-    'retention_days' => 0,
+    // Trust the CF-Connecting-IP header for the real client IP. Enable ONLY when
+    // the site is actually fronted by Cloudflare AND Cloudflare's ranges are in
+    // trusted_proxies; otherwise a client reaching another trusted proxy could
+    // spoof it. Default false.
+    'trust_cf_header' => false,
 ];
+// NOTE: there is no automatic data retention/cleanup. visits and fingerprints
+// are kept indefinitely; prune manually if needed (see README → "Хранение").

@@ -18,8 +18,12 @@ $src = file_get_contents($cfgFile);
 if ($src === false) { fwrite(STDERR, "cannot read $cfgFile\n"); exit(1); }
 
 $cnt1 = $cnt2 = 0;
+// The value pattern (?:[^'\\]|\\.)* matches an escaped apostrophe (\') inside a
+// single-quoted PHP literal, so re-running with a value that contains a quote
+// (e.g. a prior user O\'Brien) does not stop at the escaped quote and corrupt
+// the file. [^']* alone would leave a stray fragment and produce invalid PHP.
 $out = preg_replace_callback(
-    "/'pass_hash'\s*=>\s*'[^']*'/m",
+    "/'pass_hash'\s*=>\s*'(?:[^'\\\\]|\\\\.)*'/m",
     function () use ($hash) { return "'pass_hash' => '" . $hash . "'"; },
     $src, 1, $cnt1
 );
@@ -34,7 +38,7 @@ $out = preg_replace_callback(
         // treat $1/\1 in the value as backreferences).
         $uq = str_replace(['\\', "'"], ['\\\\', "\\'"], $user);
         $body = preg_replace_callback(
-            "/'user'\s*=>\s*'[^']*'/",
+            "/'user'\s*=>\s*'(?:[^'\\\\]|\\\\.)*'/",
             function () use ($uq) { return "'user' => '" . $uq . "'"; },
             $body, 1, $local
         );
@@ -52,8 +56,22 @@ if ($cnt2 !== 1) { fwrite(STDERR, "ERROR: admin user not replaced (matches=$cnt2
 // the old owner and mode (www-data, 600) — this script usually runs as root.
 umask(077);
 $tmp = $cfgFile . '.tmp';
-if (file_put_contents($tmp, $out) === false
-    || !chown($tmp, fileowner($cfgFile)) || !chgrp($tmp, filegroup($cfgFile))
+if (file_put_contents($tmp, $out) === false) {
+    @unlink($tmp);
+    fwrite(STDERR, "cannot write $tmp\n");
+    exit(1);
+}
+
+// Never publish a config that does not parse: validate the temp file with the
+// PHP linter before the atomic rename, so a bad rewrite can't break bootstrap.
+exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
+if ($lintRc !== 0) {
+    @unlink($tmp);
+    fwrite(STDERR, "ERROR: generated config failed php -l:\n" . implode("\n", $lintOut) . "\n");
+    exit(4);
+}
+
+if (!chown($tmp, fileowner($cfgFile)) || !chgrp($tmp, filegroup($cfgFile))
     || !chmod($tmp, fileperms($cfgFile) & 0777)
     || !rename($tmp, $cfgFile)) {
     @unlink($tmp);

@@ -15,6 +15,17 @@ if [ -z "$ADMIN_PASS" ] && grep -qF "'<bcrypt-hash>'" "$ROOT/inc/config.php"; th
     GENERATED=1
 fi
 
+# Persist a generated password BEFORE its hash is written to config. With
+# `set -e` any later failure (chmod, schema init) aborts the script; saving the
+# only copy of the secret first means an aborted run can never leave the owner
+# with a new hash they have no password for. A stale file from a run that failed
+# before the hash was applied is harmless: the placeholder is still in place, so
+# the next run regenerates and overwrites it.
+if [ -n "$GENERATED" ]; then
+    install -d -m 700 /etc/ip_logger
+    (umask 077; printf '%s\n' "$ADMIN_PASS" > /etc/ip_logger/admin_pass)
+fi
+
 if [ -n "$ADMIN_PASS" ]; then
     # Via env, not argv: argv is visible to every local user in `ps`.
     IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "$ADMIN_USER"
@@ -33,9 +44,8 @@ chmod o+x /var/www "$ROOT"
 sudo -u www-data php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
 
 if [ -n "$GENERATED" ]; then
-    # Not to stdout: deploy output ends up in logs and session transcripts.
-    install -d -m 700 /etc/ip_logger
-    (umask 077; printf '%s\n' "$ADMIN_PASS" > /etc/ip_logger/admin_pass)
+    # Password already saved above (before the hash was applied); never to stdout:
+    # deploy output ends up in logs and session transcripts.
     echo "admin '$ADMIN_USER' created at https://links.example.com/admin/ — password: sudo cat /etc/ip_logger/admin_pass"
 elif [ -n "$ADMIN_PASS" ]; then
     echo "admin '$ADMIN_USER' password set from ADMIN_PASS"

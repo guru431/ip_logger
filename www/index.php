@@ -39,8 +39,8 @@ function handle_pixel(string $path, string $qs): void {
         'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
         'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
         'request_path'  => '/' . $path,
-        'query_string'  => $qs ?: null,
-        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'query_string'  => $qs !== '' ? redact_query($qs) : null,
+        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
         'is_proxy'      => looks_like_proxy($headers) ? 1 : 0,
         'browser'       => $uap['browser']   ?: null,
         'browser_v'     => $uap['browser_v'] ?: null,
@@ -48,13 +48,23 @@ function handle_pixel(string $path, string $qs): void {
         'device'        => $uap['device'],
     ] + $geo;
 
-    $id = insert_visit($visit);
+    // The pixel MUST be served even if analytics writing fails (full disk, DB
+    // down): an <img> that never loads is worse than a lost log row.
+    try {
+        insert_visit($visit);
+    } catch (\Throwable $e) {
+        error_log('pixel insert_visit failed: ' . $e->getMessage());
+    }
 
     // Respond first: tg_send() can block for up to 6 s when Telegram is slow.
     serve_pixel($path);
     fastcgi_finish_request_safe();
 
-    tg_send(format_visit_message($visit));
+    try {
+        tg_send(format_visit_message($visit));
+    } catch (\Throwable $e) {
+        error_log('pixel tg_send failed: ' . $e->getMessage());
+    }
 }
 
 function handle_click(string $slug, string $qs): void {
@@ -78,8 +88,8 @@ function handle_click(string $slug, string $qs): void {
         'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
         'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
         'request_path'  => '/' . $slug,
-        'query_string'  => $qs ?: null,
-        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        'query_string'  => $qs !== '' ? redact_query($qs) : null,
+        'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
         'is_proxy'      => looks_like_proxy($headers) ? 1 : 0,
         'browser'       => $uap['browser']   ?: null,
         'browser_v'     => $uap['browser_v'] ?: null,
@@ -87,13 +97,32 @@ function handle_click(string $slug, string $qs): void {
         'device'        => $uap['device'],
     ] + $geo;
 
-    $id = insert_visit($visit);
-    increment_slug_visits((int)$row['id']);
+    // The redirect is the primary function and must happen even if the visit
+    // row cannot be written. On insert failure $id stays 0; the click page then
+    // posts v=0, which fp.php rejects (no fabricated visit_id), and the browser
+    // still redirects to target_url regardless.
+    $id = 0;
+    try {
+        $id = insert_visit($visit);
+    } catch (\Throwable $e) {
+        error_log('click insert_visit failed: ' . $e->getMessage());
+    }
+    if ($id > 0) {
+        try {
+            increment_slug_visits((int)$row['id']);
+        } catch (\Throwable $e) {
+            error_log('click increment failed: ' . $e->getMessage());
+        }
+    }
 
     serve_click_html($id, $row['target_url']);
     fastcgi_finish_request_safe();
 
-    tg_send(format_visit_message($visit, $row));
+    try {
+        tg_send(format_visit_message($visit, $row));
+    } catch (\Throwable $e) {
+        error_log('click tg_send failed: ' . $e->getMessage());
+    }
 }
 
 function serve_pixel(string $path): void {
@@ -144,9 +173,14 @@ function serve_click_html(int $visit_id, string $target): void {
 <div class="c">Loading…</div>
 <noscript><meta http-equiv="refresh" content="0;url=<?= $target_safe ?>"></noscript>
 <script>
-(function(){
 const VID = <?= $vid ?>;
 const TARGET = <?= $target_js ?>;
+let redirected = false;
+function go(){ if (redirected) return; redirected = true; location.replace(TARGET); }
+// Guaranteed redirect: an independent hard deadline that fires even if the
+// fingerprint collection stalls (e.g. OfflineAudioContext never resolves).
+setTimeout(go, 1500);
+function withTimeout(p, ms){ return Promise.race([Promise.resolve(p).catch(function(){}), new Promise(function(r){ setTimeout(function(){ r(undefined) }, ms) })]); }
 async function hash(s){
   try{
     const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));
@@ -245,9 +279,9 @@ async function send(fp){
 }
 (async () => {
   let fp = {};
-  try { fp = await collect() } catch(e){ fp = {err:String(e).slice(0,200)} }
-  send(fp); // fire-and-forget
-  setTimeout(() => { location.replace(TARGET) }, 280);
+  try { fp = await withTimeout(collect(), 1000) || {to:1} } catch(e){ fp = {err:String(e).slice(0,200)} }
+  send(fp);  // fire-and-forget; keepalive lets the POST outlive navigation
+  go();      // redirect once the fingerprint is on its way — setTimeout above is the hard fallback
 })();
 </script>
 </body></html><?php

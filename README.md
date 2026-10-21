@@ -8,9 +8,16 @@ Tracking pixel and click tracker for self-hosted deployments.
 
 | URL | Назначение | Поведение |
 |-----|------------|-----------|
-| `https://links.example.com/i.gif?<любой-маркер>` | **Email-трекинг (открытия писем)** — вставляется как `<img>` в HTML-письмо | Лог + отдача 1×1 transparent GIF |
+| `https://links.example.com/i.gif?<любой-маркер>` | **Email-трекинг (загрузка пикселя)** — вставляется как `<img>` в HTML-письмо | Лог + отдача 1×1 transparent GIF |
 | `https://links.example.com/<slug>` | **Click-трекинг + fingerprint** — отправляется как обычная ссылка | Лог + HTML с JS-fingerprint → редирект на `target_url` slug-а |
 | `https://links.example.com/admin/` | Админка | Login → дашборд + управление slug-ами |
+
+> **Что на самом деле измеряется.** Пиксель фиксирует *загрузку картинки*, а не гарантированное
+> «открытие человеком». Содержимое могут подгружать прокси и сканеры почты, предпросмотрщики ссылок,
+> антивирусы и фоновый prefetch; кэш клиента способен не повторить запрос. Apple Mail Privacy
+> Protection скачивает изображения в фоне при получении письма и прячет реальный IP за прокси Apple
+> (аналогично Gmail-прокси). Поэтому число запросов ≠ число прочтений, а IP/гео могут принадлежать
+> инфраструктуре, а не получателю. `is_proxy` — эвристика по заголовкам, не доказательство.
 
 ## Стек
 
@@ -43,14 +50,14 @@ Tracking pixel and click tracker for self-hosted deployments.
 │   ├── _common.php                 session-auth + layout
 │   ├── index.php                   список визитов (фильтры: kind/slug/cc/ip/days)
 │   ├── visit.php?id=N              детальная карточка визита + fingerprint
-│   └── slugs.php                   CRUD slug → target_url
+│   └── slugs.php                   slug → target_url: create / enable-disable / delete (без edit)
 ├── geoip/
 │   ├── dbip-city.mmdb              ~125 MB, обновляется cron-ом
 │   └── dbip-asn.mmdb               ~9 MB
 ├── lib/
 │   ├── mmdb_update.sh              ежемесячный refresh (db-ip.com)
 │   ├── set_admin.php               задаёт admin user/password в config.php
-│   └── setup.sh                    one-shot первичная настройка
+│   └── setup.sh                    post-deploy: права + схема БД (+ пароль при первой установке)
 └── vendor/                         composer-зависимости (geoip2, maxmind-db)
 ```
 
@@ -89,18 +96,30 @@ Slug 3-32 символа из `[A-Za-z0-9_-]`. Если оставить пус�
 ```
 https://links.example.com/promo1
 ```
-*Вставляется в письмо/чат/SMS. При клике открывается HTML с JS-фингерпринтом (300 ms), потом тихий редирект на `target_url`. Если JS отключён — мгновенный `<meta refresh>` без fingerprint, но визит лог пишется на сервере независимо от JS.*
+*Вставляется в письмо/чат/SMS. При клике открывается HTML, который собирает JS-fingerprint и делает
+тихий редирект на `target_url` сразу по готовности сбора; независимый жёсткий таймер (1.5 с)
+гарантирует переход, даже если отдельная проба зависла. Если JS отключён — мгновенный `<meta refresh>`
+без fingerprint. Визит логируется на сервере независимо от JS и даже при недоступности БД (редирект
+важнее строки лога).*
 
 ## Безопасность
 
-- `inc/config.php` — chmod 600, owner www-data — содержит TG-токен и хеш админ-пароля
-- `.iplog_db_pass` — chmod 600, owner www-data — пароль `iplog` к MariaDB
+- `inc/config.php` и файл пароля БД должны быть доступны только доверенным пользователям и процессу PHP.
 - DB пользователь `iplog` имеет права только на `ip_logger.*`
 - `<DirectoryMatch>` блокирует прямой HTTP-доступ к `inc/`, `geoip/`, `vendor/`, `lib/`
-- Админка: bcrypt + session, IP-binding (привязка к IP при login), CSRF-токен на всех POST,
-  выход — тоже POST. После 5 неудачных входов с IP — блокировка на 15 мин (`login_fails`);
-  снять раньше — `DELETE FROM login_fails`
+- Админка: bcrypt + session, IP-binding + идл/абсолютный TTL сессии (2 ч / 24 ч), CSRF-токен на
+  всех POST, выход — тоже POST, мутации slug-ов через POST→303→GET. После 5 неудачных входов с IP —
+  блокировка на 15 мин (`login_fails`); снять раньше — `DELETE FROM login_fails`. Смена пароля
+  действующие сессии не отзывает (ограничены только TTL) — см. FINDINGS/owner-решение.
+- Query-строка перед записью и отправкой в TG чистится от значений чувствительных ключей
+  (`token/key/secret/password/...`) — `redact_query()`; маркеры рассылки остаются как есть.
 - `robots.txt: Disallow /`
+
+## Хранение данных
+
+Автоматической очистки нет: `visits` и `fingerprints` хранятся бессрочно, база растёт. При
+необходимости удалять старые записи вручную (напр. `DELETE FROM visits WHERE ts < NOW() - INTERVAL
+N DAY` + связанные `fingerprints`). Параметр `retention_days` убран как неработавший.
 
 ## TG-нотификации
 
@@ -122,6 +141,29 @@ Follow-up при получении fingerprint:
 · 🖥 1920x1080@1
 · 🎮 NVIDIA GeForce RTX 3060
 ```
+
+## Первичная установка нового хоста
+
+Команда деплоя (ниже) — это **post-deploy существующего** хоста: она исключает `vendor/`,
+`composer.*`, `geoip/` и секреты, а `setup.sh` чинит только права и схему. На чистом хосте эти
+предпосылки надо создать вручную **до** первого деплоя:
+
+1. MariaDB: база `ip_logger` + пользователь `iplog` с правами только на `ip_logger.*`.
+2. `inc/config.php` ← скопировать из `config.php.example`, вписать TG-токен/chat_id (или через
+   `IP_LOGGER_TG_*`); `.iplog_db_pass` ← пароль `iplog` (оба chmod 600 www-data).
+3. `composer install` в веб-корне → `vendor/` (пакет `geoip2/geoip2`).
+4. `geoip/`: первый прогон `lib/mmdb_update.sh` (или скачать `dbip-city/asn` вручную).
+5. cron `/etc/cron.d/ip_logger_mmdb` (см. раздел Cron).
+
+Затем обычный деплой из `www/` + `setup.sh` (на первой установке он сгенерирует пароль админки в
+`/etc/ip_logger/admin_pass`). `composer.lock` в git не хранится — точная фиксация версий зависимостей
+не задана.
+
+## Тесты
+
+Быстрый локальный smoke без БД/сети/браузера: `php tests/smoke.php` (php -l всех файлов `www/`,
+контракты `parse_ua`/`tg_escape`/`redact_query`, синтаксис генерируемого клик-JS через `node --check`).
+Запускать перед деплоем. MariaDB, браузерный редирект и реальная доставка TG — ручные integration-проверки.
 
 ## Что НЕ в git
 

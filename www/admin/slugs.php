@@ -3,48 +3,64 @@ declare(strict_types=1);
 require __DIR__ . '/_common.php';
 admin_auth_or_login();
 
-$msg = $err = '';
+// Slug names that collide with a real file/dir or a routed path: the vhost
+// DirectoryMatch / .htaccess rewrite handles them before find_slug() ever runs,
+// so such a slug would be created but unreachable. Reject them up front.
+const RESERVED_SLUGS = ['admin', 'inc', 'lib', 'vendor', 'geoip', 'fp', 'index', 'robots', 'favicon', 'i'];
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    // POST → 303 → GET (Post/Redirect/Get). A browser refresh then re-issues the
+    // GET, never the mutation, so a toggle/create is not silently repeated.
+    $flash = $ferr = '';
     if (!csrf_verify()) {
-        http_response_code(400);
-        $err = 'Invalid CSRF token — reload the page and try again';
-        $action = '';
+        $ferr = 'Invalid CSRF token — reload the page and try again';
     } else {
-    $action = $_POST['action'] ?? '';
-    if ($action === 'create') {
-        $slug = trim((string)($_POST['slug'] ?? ''));
-        $url  = trim((string)($_POST['url']  ?? ''));
-        $label = trim((string)($_POST['label'] ?? ''));
-        if ($slug === '') $slug = generate_slug(6);
-        if (!preg_match('~^[A-Za-z0-9_-]{3,32}$~', $slug)) {
-            $err = 'slug must be 3-32 chars [A-Za-z0-9_-]';
-        } elseif (!safe_url($url)) {
-            $err = 'target URL must be http(s)://...';
-        } else {
-            try {
-                $st = db()->prepare("INSERT INTO slugs (slug, target_url, label) VALUES (?,?,?)");
-                $st->execute([$slug, $url, $label !== '' ? $label : null]);
-                $msg = "Created /$slug → $url";
-            } catch (\PDOException $e) {
-                $err = 'DB error: ' . (str_contains($e->getMessage(), 'Duplicate') ? 'slug already exists' : 'see logs');
+        $action = $_POST['action'] ?? '';
+        if ($action === 'create') {
+            $slug = trim((string)($_POST['slug'] ?? ''));
+            $url  = trim((string)($_POST['url']  ?? ''));
+            $label = trim((string)($_POST['label'] ?? ''));
+            if ($slug === '') $slug = generate_slug(6);
+            if (!preg_match('~^[A-Za-z0-9_-]{3,32}$~', $slug)) {
+                $ferr = 'slug must be 3-32 chars [A-Za-z0-9_-]';
+            } elseif (in_array(strtolower($slug), RESERVED_SLUGS, true)) {
+                $ferr = "slug '$slug' is reserved (collides with a system path)";
+            } elseif (!safe_url($url)) {
+                $ferr = 'target URL must be http(s)://...';
+            } else {
+                try {
+                    db()->prepare("INSERT INTO slugs (slug, target_url, label) VALUES (?,?,?)")
+                        ->execute([$slug, $url, $label !== '' ? $label : null]);
+                    $flash = "Created /$slug";
+                } catch (\PDOException $e) {
+                    $ferr = 'DB error: ' . (str_contains($e->getMessage(), 'Duplicate') ? 'slug already exists' : 'see logs');
+                }
+            }
+        } elseif ($action === 'setstate' || $action === 'delete') {
+            // Same guard as visit.php: rejects empty, non-numeric and array ids.
+            $id = filter_input(INPUT_POST, 'id', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (!$id) {
+                $ferr = 'bad id';
+            } elseif ($action === 'setstate') {
+                // Set the explicit desired state (not a flip): a repeated POST is
+                // idempotent, so a refresh cannot re-enable a disabled slug.
+                $want = (int)(($_POST['enabled'] ?? '0') === '1');
+                db()->prepare("UPDATE slugs SET enabled = ? WHERE id = ?")->execute([$want, $id]);
+                $flash = "#$id " . ($want ? 'enabled' : 'disabled');
+            } else {
+                db()->prepare("DELETE FROM slugs WHERE id = ?")->execute([$id]);
+                $flash = "Deleted #$id";
             }
         }
-    } elseif ($action === 'toggle' || $action === 'delete') {
-        // Same guard as visit.php: rejects empty, non-numeric and array ids.
-        $id = filter_input(INPUT_POST, 'id', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if (!$id) {
-            $err = 'bad id';
-        } elseif ($action === 'toggle') {
-            db()->prepare("UPDATE slugs SET enabled = 1 - enabled WHERE id = ?")->execute([$id]);
-            $msg = "Toggled #$id";
-        } else {
-            db()->prepare("DELETE FROM slugs WHERE id = ?")->execute([$id]);
-            $msg = "Deleted #$id";
-        }
     }
-    }
+    $q = $ferr !== '' ? 'err=' . rawurlencode($ferr) : 'msg=' . rawurlencode($flash);
+    http_response_code(303);
+    header('Location: /admin/slugs.php?' . $q);
+    exit;
 }
+
+$msg = (string)($_GET['msg'] ?? '');
+$err = (string)($_GET['err'] ?? '');
 
 $slugs = db()->query("SELECT * FROM slugs ORDER BY created_at DESC")->fetchAll();
 $base  = $GLOBALS['CFG']['site']['base'];
@@ -77,7 +93,7 @@ header_html('slugs');
   <td class="dim"><?= htmlspecialchars(substr((string)$s['created_at'], 0, 16)) ?></td>
   <td><?= $s['enabled'] ? '<span style="color:#5c5">on</span>' : '<span class="dim">off</span>' ?></td>
   <td>
-    <form class="inline" method="post"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><?= csrf_field() ?><button>toggle</button></form>
+    <form class="inline" method="post"><input type="hidden" name="action" value="setstate"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><input type="hidden" name="enabled" value="<?= $s['enabled'] ? '0' : '1' ?>"><?= csrf_field() ?><button><?= $s['enabled'] ? 'disable' : 'enable' ?></button></form>
     <form class="inline" method="post" onsubmit="return confirm('delete /<?= htmlspecialchars($s['slug'], ENT_QUOTES) ?>?')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><?= csrf_field() ?><button class="btn-danger">×</button></form>
   </td>
 </tr>

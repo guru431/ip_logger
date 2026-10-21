@@ -31,6 +31,12 @@ function csrf_verify(): bool {
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_SEC  = 900;
 
+// Session lifetime, enforced by the app (the cookie itself is a session cookie,
+// whose expiry the browser controls). A session is dropped once it is older than
+// SESSION_ABS_TTL since login, or idle longer than SESSION_IDLE_TTL.
+const SESSION_ABS_TTL  = 86400; // 24 h since login
+const SESSION_IDLE_TTL = 7200;  // 2 h since last request
+
 // Takes an attempt slot BEFORE the password is checked. The slot is a single
 // conditional UPDATE, so parallel requests cannot all slip under the limit.
 function login_attempt_allowed(): bool {
@@ -77,7 +83,7 @@ function admin_auth_or_login(): void {
         } elseif ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
             login_fails_reset();
             session_regenerate_id(true);
-            $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'ip' => client_ip()];
+            $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'seen' => time(), 'ip' => client_ip()];
             $next = (string)($_POST['next'] ?? '/admin/');
             if (!preg_match('~^/[^/\\\\]~', $next)) { $next = '/admin/'; }
             header('Location: ' . $next);
@@ -87,7 +93,18 @@ function admin_auth_or_login(): void {
         }
     } else { $err = ''; }
 
-    if (!empty($_SESSION['admin']) && $_SESSION['admin']['ip'] === client_ip()) return;
+    if (!empty($_SESSION['admin']) && $_SESSION['admin']['ip'] === client_ip()) {
+        // Enforce absolute and idle lifetime: an abandoned session must not stay
+        // valid indefinitely just because the browser keeps the cookie.
+        $now  = time();
+        $ts   = (int)($_SESSION['admin']['ts'] ?? 0);
+        $seen = (int)($_SESSION['admin']['seen'] ?? $ts);
+        if ($ts > 0 && ($now - $ts) <= SESSION_ABS_TTL && ($now - $seen) <= SESSION_IDLE_TTL) {
+            $_SESSION['admin']['seen'] = $now;
+            return;
+        }
+        $_SESSION = []; // expired — fall through to the login form
+    }
 
     render_login($err);
     exit;
@@ -157,7 +174,13 @@ pre{background:#000;padding:8px;border-radius:3px;overflow:auto;font-size:11px;m
 HTML;
 }
 
-function footer_html(): void { echo '</main></body></html>'; }
+function footer_html(): void {
+    // DB-IP Lite is distributed under CC BY 4.0, which requires visible
+    // attribution on pages that present its geolocation data.
+    echo '<footer style="margin:24px 0 8px;color:#666;font-size:11px">'
+       . 'GeoIP data: <a href="https://db-ip.com" rel="noreferrer" target="_blank" style="color:#789">IP Geolocation by DB-IP</a> (CC BY 4.0)'
+       . '</footer></main></body></html>';
+}
 
 function flag_emoji(?string $cc): string {
     if (!$cc || strlen($cc) !== 2) return '';

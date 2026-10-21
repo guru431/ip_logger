@@ -11,6 +11,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     exit;
 }
 
+// Reject oversized bodies by the declared Content-Length BEFORE reading them,
+// so a large POST cannot be buffered into memory first. The post-read check
+// stays as a fallback for chunked requests that omit Content-Length.
+if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 65536) { http_response_code(413); echo '{"ok":false}'; exit; }
+
 $raw = file_get_contents('php://input') ?: '';
 if (strlen($raw) > 65536) { http_response_code(413); echo '{"ok":false}'; exit; }
 

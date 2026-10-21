@@ -42,10 +42,15 @@ function client_ip(): string {
         return $remote;
     }
 
-    // Cloudflare sets a single authoritative client IP.
-    $cf = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '';
-    if ($cf !== '' && filter_var($cf, FILTER_VALIDATE_IP)) {
-        return $cf;
+    // Cloudflare sets a single authoritative client IP — but only trust it when
+    // the deployment is actually fronted by Cloudflare (trust_cf_header = true).
+    // Otherwise any client that can reach a trusted non-CF proxy (e.g. a plain
+    // nginx) could inject a spoofed CF-Connecting-IP and override X-Forwarded-For.
+    if (!empty($GLOBALS['CFG']['trust_cf_header'])) {
+        $cf = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '';
+        if ($cf !== '' && filter_var($cf, FILTER_VALIDATE_IP)) {
+            return $cf;
+        }
     }
 
     // X-Forwarded-For: client appends, each proxy adds its peer on the right.
@@ -73,7 +78,13 @@ function client_ip(): string {
 function all_request_headers(): array {
     // Never capture credential-bearing headers: they would be persisted in the
     // DB (visits.headers_json) and could leak secrets sent to the endpoint.
-    static $deny = ['cookie' => 1, 'authorization' => 1, 'proxy-authorization' => 1];
+    // A denylist can never be exhaustive, so query strings are additionally
+    // scrubbed by redact_query() before storage — see that function.
+    static $deny = [
+        'cookie' => 1, 'authorization' => 1, 'proxy-authorization' => 1,
+        'x-api-key' => 1, 'x-auth-token' => 1, 'x-amz-security-token' => 1,
+        'x-csrf-token' => 1, 'x-xsrf-token' => 1, 'api-key' => 1,
+    ];
     $h = [];
     foreach ($_SERVER as $k => $v) {
         if (strncmp($k, 'HTTP_', 5) === 0) {
@@ -92,6 +103,24 @@ function all_request_headers(): array {
 function ch_unwrap(string $v): string {
     // Sec-CH-UA values come quoted: "Windows", "13.5.0", arm — strip quotes.
     return trim($v, " \"");
+}
+
+function redact_query(?string $qs): ?string {
+    // The query string is attacker-controlled and ends up in the DB and in the
+    // Telegram message. Tracking markers are opaque ids and stay intact, but a
+    // caller may append a real secret (?token=...&api_key=...). Mask the VALUE
+    // of known-sensitive keys so it is neither stored nor forwarded.
+    if ($qs === null || $qs === '') return $qs;
+    static $secret = '~^(token|key|secret|password|passwd|pwd|auth|apikey|api_key|access_token|session|sig|signature)$~i';
+    $out = [];
+    foreach (explode('&', $qs) as $pair) {
+        $kv = explode('=', $pair, 2);
+        if (count($kv) === 2 && preg_match($secret, (string)urldecode($kv[0]))) {
+            $kv[1] = 'REDACTED';
+        }
+        $out[] = implode('=', $kv);
+    }
+    return implode('&', $out);
 }
 
 function looks_like_proxy(array $headers): bool {
@@ -121,27 +150,38 @@ function safe_url(string $url): bool {
 
 function parse_ua(string $ua): array {
     $out = ['browser' => '', 'browser_v' => '', 'os' => '', 'device' => 'desktop'];
-    if (preg_match('~(Edg|EdgA)/([\d.]+)~', $ua, $m))         { $out['browser']='Edge';     $out['browser_v']=$m[2]; }
-    elseif (preg_match('~(OPR|Opera)/([\d.]+)~', $ua, $m))    { $out['browser']='Opera';    $out['browser_v']=$m[2]; }
-    elseif (preg_match('~Firefox/([\d.]+)~', $ua, $m))        { $out['browser']='Firefox';  $out['browser_v']=$m[1]; }
-    elseif (preg_match('~Chrome/([\d.]+)~', $ua, $m))         { $out['browser']='Chrome';   $out['browser_v']=$m[1]; }
-    elseif (preg_match('~Version/([\d.]+).*Safari~', $ua, $m)){ $out['browser']='Safari';   $out['browser_v']=$m[1]; }
+    // iOS browsers reuse the Safari token, so match their own markers (EdgiOS,
+    // OPiOS, FxiOS, CriOS) BEFORE the generic Version/…Safari branch.
+    if     (preg_match('~(?:Edg|EdgA|EdgiOS)/([\d.]+)~', $ua, $m))   { $out['browser']='Edge';    $out['browser_v']=$m[1]; }
+    elseif (preg_match('~(?:OPR|OPiOS|Opera)/([\d.]+)~', $ua, $m))   { $out['browser']='Opera';   $out['browser_v']=$m[1]; }
+    elseif (preg_match('~(?:Firefox|FxiOS)/([\d.]+)~', $ua, $m))     { $out['browser']='Firefox'; $out['browser_v']=$m[1]; }
+    elseif (preg_match('~(?:Chrome|CriOS)/([\d.]+)~', $ua, $m))      { $out['browser']='Chrome';  $out['browser_v']=$m[1]; }
+    elseif (preg_match('~Version/([\d.]+).*Safari~', $ua, $m))       { $out['browser']='Safari';  $out['browser_v']=$m[1]; }
     elseif (preg_match('~(curl|wget|python|Go-http-client|Java)/([\d.]+)~i', $ua, $m)) { $out['browser']=$m[1]; $out['browser_v']=$m[2]; }
 
-    if     (preg_match('~Windows NT 10\.0~', $ua))    $out['os']='Windows 10/11';
-    elseif (preg_match('~Windows NT ([\d.]+)~', $ua, $m)) $out['os']='Windows '.$m[1];
-    elseif (preg_match('~Mac OS X ([\d_.]+)~', $ua, $m))  $out['os']='macOS '.str_replace('_', '.', $m[1]);
-    elseif (preg_match('~Android ([\d.]+)~', $ua, $m))    $out['os']='Android '.$m[1];
-    elseif (preg_match('~iPhone OS ([\d_.]+)~', $ua, $m)) $out['os']='iOS '.str_replace('_', '.', $m[1]);
-    elseif (preg_match('~Linux~', $ua))                   $out['os']='Linux';
+    if     (preg_match('~Windows NT 10\.0~', $ua))          $out['os']='Windows 10/11';
+    elseif (preg_match('~Windows NT ([\d.]+)~', $ua, $m))   $out['os']='Windows '.$m[1];
+    // iPhone "CPU iPhone OS 17_0" and iPad "CPU OS 18_0" — both before Mac OS X.
+    elseif (preg_match('~CPU (?:iPhone )?OS ([\d_]+)~', $ua, $m)) $out['os']='iOS '.str_replace('_', '.', $m[1]);
+    elseif (preg_match('~iPhone OS ([\d_.]+)~', $ua, $m))   $out['os']='iOS '.str_replace('_', '.', $m[1]);
+    elseif (preg_match('~Mac OS X ([\d_.]+)~', $ua, $m))    $out['os']='macOS '.str_replace('_', '.', $m[1]);
+    elseif (preg_match('~Android ([\d.]+)~', $ua, $m))      $out['os']='Android '.$m[1];
+    elseif (preg_match('~Linux~', $ua))                     $out['os']='Linux';
 
-    if (preg_match('~Mobile|Android|iPhone~', $ua)) $out['device']='mobile';
-    elseif (preg_match('~iPad|Tablet~', $ua))      $out['device']='tablet';
+    // Tablets first: iPad, explicit "Tablet", and Android without the "Mobile"
+    // token (Android phones always carry "Mobile", tablets do not).
+    if     (preg_match('~iPad|Tablet~', $ua))            $out['device']='tablet';
+    elseif (preg_match('~Android(?!.*Mobile)~', $ua))    $out['device']='tablet';
+    elseif (preg_match('~Mobile|Android|iPhone~', $ua))  $out['device']='mobile';
     return $out;
 }
 
 function tg_escape(string $s): string {
-    return htmlspecialchars($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    // Telegram's plain sendMessage HTML parser supports only &lt; &gt; &amp;
+    // &quot; and numeric entities — NOT named ones like &apos;. ENT_HTML5 emits
+    // &apos; for "'", which Telegram rejects, so use ENT_HTML401 (the default,
+    // numeric &#039;) and substitute invalid UTF-8 instead of returning "".
+    return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
 function transparent_gif(): string {

@@ -41,7 +41,11 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
         }
     } else if (!empty($visit['request_path'])) {
         $rp = $visit['request_path'];
-        if (!empty($visit['query_string'])) $rp .= '?' . $visit['query_string'];
+        if (!empty($visit['query_string'])) {
+            $q = (string)$visit['query_string'];
+            if (mb_strlen($q) > 160) $q = mb_substr($q, 0, 157) . '...';
+            $rp .= '?' . $q;
+        }
         $head .= ' <code>' . tg_escape($rp) . '</code>';
     }
 
@@ -144,7 +148,13 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
     }
 
     $lines[] = '🕐 ' . date('Y-m-d H:i:s T');
-    return implode("\n", $lines);
+    $msg = implode("\n", $lines);
+    // sendMessage caps text at 4096 UTF-16 code units. Every field above is
+    // already bounded, so this guard should never fire; if it somehow does, fall
+    // back to the complete <head> line (itself bounded) rather than slicing the
+    // assembled HTML mid-tag/entity, which Telegram's parser would reject.
+    if (mb_strlen($msg) > 4000) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
+    return $msg;
 }
 
 function format_fingerprint_followup(int $visit_id, array $fp_row, array $hdrs = []): string {

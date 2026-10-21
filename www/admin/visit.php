@@ -21,6 +21,11 @@ $st->execute([$id]);
 $r = $st->fetch();
 if (!$r) { http_response_code(404); exit; }
 
+// A fingerprint row can exist with individual probes NULL (unsupported / failed
+// / not reported). Render NULL as "—" so a missing probe is not shown as a real
+// 0 or ✗, which would read as a genuine measurement.
+$dash = static fn($v): string => ($v === null || $v === '') ? '—' : htmlspecialchars((string)$v);
+
 header_html("visit #$id");
 ?>
 <div class="card"><h3 style="margin-top:0">visit #<?= $id ?></h3>
@@ -47,14 +52,14 @@ header_html("visit #$id");
 <tr><th>canvas</th><td><code><?= htmlspecialchars((string)$r['canvas_hash']) ?></code></td></tr>
 <tr><th>webgl</th><td><?= htmlspecialchars((string)$r['webgl_vendor']) ?> / <?= htmlspecialchars((string)$r['webgl_renderer']) ?></td></tr>
 <tr><th>audio</th><td><code><?= htmlspecialchars((string)$r['audio_hash']) ?></code></td></tr>
-<tr><th>screen</th><td><?= (int)$r['screen_w'] ?>×<?= (int)$r['screen_h'] ?> (avail <?= (int)$r['avail_w'] ?>×<?= (int)$r['avail_h'] ?>) @<?= htmlspecialchars((string)$r['pixel_ratio']) ?>x · depth <?= (int)$r['color_depth'] ?></td></tr>
-<tr><th>cpu/ram</th><td><?= (int)$r['cpu_cores'] ?> cores / <?= htmlspecialchars((string)$r['memory_gb']) ?> GB</td></tr>
-<tr><th>platform</th><td><?= htmlspecialchars((string)$r['platform']) ?></td></tr>
-<tr><th>languages</th><td><?= htmlspecialchars((string)$r['languages']) ?></td></tr>
-<tr><th>tz</th><td><?= htmlspecialchars((string)$r['timezone']) ?> (offset <?= (int)$r['timezone_offset'] ?>)</td></tr>
-<tr><th>touch</th><td><?= (int)$r['touch_points'] ?></td></tr>
-<tr><th>cookies/dnt</th><td>cookies=<?= $r['cookies_enabled'] ? '✓' : '✗' ?> · dnt=<?= htmlspecialchars((string)$r['do_not_track']) ?></td></tr>
-<tr><th>headless</th><td><?php if ($r['headless_score']): ?><span class="warn">score=<?= (int)$r['headless_score'] ?></span><?php else: ?><span class="dim">0 (none)</span><?php endif ?> <span class="dim"><?= htmlspecialchars((string)$r['headless_signals']) ?></span></td></tr>
+<tr><th>screen</th><td><?php if ($r['screen_w'] === null): ?><span class="dim">—</span><?php else: ?><?= (int)$r['screen_w'] ?>×<?= (int)$r['screen_h'] ?> (avail <?= (int)$r['avail_w'] ?>×<?= (int)$r['avail_h'] ?>) @<?= $dash($r['pixel_ratio']) ?>x · depth <?= $dash($r['color_depth']) ?><?php endif ?></td></tr>
+<tr><th>cpu/ram</th><td><?= $dash($r['cpu_cores']) ?> cores / <?= $dash($r['memory_gb']) ?> GB</td></tr>
+<tr><th>platform</th><td><?= $dash($r['platform']) ?></td></tr>
+<tr><th>languages</th><td><?= $dash($r['languages']) ?></td></tr>
+<tr><th>tz</th><td><?= $dash($r['timezone']) ?> (offset <?= $dash($r['timezone_offset']) ?>)</td></tr>
+<tr><th>touch</th><td><?= $dash($r['touch_points']) ?></td></tr>
+<tr><th>cookies/dnt</th><td>cookies=<?= $r['cookies_enabled'] === null ? '—' : ($r['cookies_enabled'] ? '✓' : '✗') ?> · dnt=<?= $dash($r['do_not_track']) ?></td></tr>
+<tr><th>headless</th><td><?php if ($r['headless_score'] === null): ?><span class="dim">n/a</span><?php elseif ((int)$r['headless_score'] > 0): ?><span class="warn">score=<?= (int)$r['headless_score'] ?></span><?php else: ?><span class="dim">0 (none)</span><?php endif ?> <span class="dim"><?= htmlspecialchars((string)$r['headless_signals']) ?></span></td></tr>
 <tr><th>fonts</th><td><?php
   $fa = explode(',', (string)$r['fonts']);
   foreach ($fa as $f) if (trim($f) !== '') echo '<span class="pill">' . htmlspecialchars(trim($f)) . '</span>';
