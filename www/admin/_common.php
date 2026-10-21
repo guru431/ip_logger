@@ -110,13 +110,25 @@ function admin_auth_or_login(): void {
     exit;
 }
 
+// Tab icon for the admin pages only, inlined as a data URI: the public
+// /favicon.ico must stay the blank GIF that click pages show.
+const ADMIN_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    . '<rect width="32" height="32" rx="7" fill="#0050a0"/><circle cx="16" cy="16" r="2.6" fill="#fff"/>'
+    . '<path d="M19.9 12.1a5.5 5.5 0 0 1 0 7.8M12.1 12.1a5.5 5.5 0 0 0 0 7.8M23.1 8.9a10 10 0 0 1 0 14.2M8.9 8.9a10 10 0 0 0 0 14.2"'
+    . ' fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>';
+
+function admin_icon_link(): string {
+    return '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,' . base64_encode(ADMIN_ICON_SVG) . '">';
+}
+
 function render_login(string $err = ''): void {
     header('Content-Type: text/html; charset=utf-8');
     $next = htmlspecialchars((string)($_SERVER['REQUEST_URI'] ?? '/admin/'), ENT_QUOTES, 'UTF-8');
     $err_html = $err ? '<p class="err">' . htmlspecialchars($err) . '</p>' : '';
     $csrf = csrf_field();
+    $icon = admin_icon_link();
     echo <<<HTML
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>ip_logger admin</title>
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>ip_logger admin</title>$icon
 <style>body{font:14px system-ui;background:#222;color:#ddd;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
 form{background:#333;padding:24px;border-radius:6px;width:300px}
 input{width:100%;padding:8px;margin:6px 0;background:#222;color:#ddd;border:1px solid #555;border-radius:3px;box-sizing:border-box}
@@ -134,9 +146,10 @@ function header_html(string $title): void {
     $u = htmlspecialchars((string)($_SESSION['admin']['user'] ?? ''), ENT_QUOTES, 'UTF-8');
     $t = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
     $csrf = csrf_field();
+    $icon = admin_icon_link();
     header('Content-Type: text/html; charset=utf-8');
     echo <<<HTML
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>$t — ip_logger</title>
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>$t — ip_logger</title>$icon
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 *{box-sizing:border-box}body{font:13px/1.4 system-ui,sans-serif;background:#1c1c1c;color:#e0e0e0;margin:0}
