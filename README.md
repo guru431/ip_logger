@@ -166,7 +166,8 @@ Follow-up при получении fingerprint:
 ## Тесты
 
 Быстрый локальный smoke без БД/сети/браузера: `php tests/smoke.php` (php -l всех файлов `www/`,
-контракты `parse_ua`/`tg_escape`/`redact_query`, синтаксис генерируемого клик-JS через `node --check`).
+контракты `parse_ua`/`tg_escape`/`redact_query`/`client_ip`, лимит длины TG-сообщения, синтаксис
+генерируемого клик-JS через `node --check`).
 Запускать перед деплоем. MariaDB, браузерный редирект и реальная доставка TG — ручные integration-проверки.
 
 ## Что НЕ в git

@@ -41,6 +41,9 @@ const SESSION_IDLE_TTL = 7200;  // 2 h since last request
 // conditional UPDATE, so parallel requests cannot all slip under the limit.
 function login_attempt_allowed(): bool {
     $ip = ip_to_binary(client_ip());
+    // Drop expired counters of ALL IPs: a row is otherwise removed only by a
+    // successful login, so IPs that never log in (scanners) would pile up.
+    db()->prepare("DELETE FROM login_fails WHERE t <= UNIX_TIMESTAMP() - ?")->execute([LOGIN_LOCK_SEC]);
     // Create the counter, or zero it once the lock has expired.
     db()->prepare(
         "INSERT INTO login_fails (ip, n, t) VALUES (?, 0, UNIX_TIMESTAMP())

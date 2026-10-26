@@ -22,6 +22,13 @@ http_response_code(404);
 
 
 function handle_pixel(string $path, string $qs): void {
+    // Respond first: unlike a click, the response does not depend on the visit
+    // row, while the geo lookup, the DB insert (a connect timeout when MariaDB
+    // is down) and tg_send() (up to 6 s when Telegram is slow) would all delay
+    // the <img>. An image that never loads is worse than a lost log row.
+    serve_pixel($path);
+    fastcgi_finish_request_safe();
+
     $ip = client_ip();
     $ua = $_SERVER['HTTP_USER_AGENT'] ?? '';
     $headers = all_request_headers();
@@ -48,17 +55,12 @@ function handle_pixel(string $path, string $qs): void {
         'device'        => $uap['device'],
     ] + $geo;
 
-    // The pixel MUST be served even if analytics writing fails (full disk, DB
-    // down): an <img> that never loads is worse than a lost log row.
+    // A failed insert (full disk, DB down) must not cost the notification.
     try {
         insert_visit($visit);
     } catch (\Throwable $e) {
         error_log('pixel insert_visit failed: ' . $e->getMessage());
     }
-
-    // Respond first: tg_send() can block for up to 6 s when Telegram is slow.
-    serve_pixel($path);
-    fastcgi_finish_request_safe();
 
     try {
         tg_send(format_visit_message($visit));

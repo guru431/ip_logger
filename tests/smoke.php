@@ -33,7 +33,7 @@ foreach ($phpFiles as $f) {
 }
 
 // 2) Pure-function contracts (util.php).
-echo "[2] util.php units\n";
+echo "[2] util.php / notify.php units\n";
 $GLOBALS['CFG'] = ['trust_cf_header' => false, 'trusted_proxies' => []];
 require $www . '/inc/util.php';
 
@@ -45,6 +45,29 @@ $ipad = parse_ua('Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.
 check('parse_ua iPad → tablet + iOS', $ipad['device'] === 'tablet' && str_starts_with($ipad['os'], 'iOS'), json_encode($ipad));
 $atab = parse_ua('Mozilla/5.0 (Linux; Android 13; SM-X710) Chrome/122.0 Safari/537.36');
 check('parse_ua Android tablet (no "Mobile") → tablet', $atab['device'] === 'tablet');
+$long = parse_ua('Mozilla/5.0 (Windows NT ' . str_repeat('1', 200) . ') Chrome/' . str_repeat('9', 200));
+check('parse_ua cuts UA-copied browser_v/os to the visits columns (40/80)',
+    strlen($long['browser_v']) <= 40 && strlen($long['os']) <= 80, json_encode($long));
+
+$GLOBALS['CFG']['trusted_proxies'] = ['10.0.0.0/8'];
+$_SERVER['REMOTE_ADDR'] = '10.0.0.1';
+$_SERVER['HTTP_X_REAL_IP'] = '6.6.6.6';
+check('client_ip ignores client-spoofable X-Real-IP behind a trusted proxy', client_ip() === '10.0.0.1', client_ip());
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '6.6.6.6, 203.0.113.7';
+check('client_ip takes the right-most untrusted XFF hop', client_ip() === '203.0.113.7', client_ip());
+unset($_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_REAL_IP'], $_SERVER['HTTP_X_FORWARDED_FOR']);
+$GLOBALS['CFG']['trusted_proxies'] = [];
+
+// Telegram rejects (400, notification lost) text over 4096 UTF-16 code units.
+require $www . '/inc/notify.php';
+$u16 = fn(string $s): int => intdiv(strlen(mb_convert_encoding($s, 'UTF-16LE', 'UTF-8')), 2);
+$visit = array_fill_keys(['slug', 'request_path', 'query_string', 'headers_json', 'country_code', 'city',
+    'region', 'country_name', 'asn_org', 'asn', 'is_proxy', 'browser', 'browser_v', 'os', 'device',
+    'accept_lang', 'referer', 'target_url'], null) + ['kind' => 'pixel', 'ip_str' => '203.0.113.7'];
+$msg = format_visit_message(['accept_lang' => str_repeat('😀', 2100)] + $visit);
+check('TG message ≤ 4096 UTF-16 units with emoji (2 units each)', $u16($msg) <= 4096, $u16($msg) . ' units');
+$msg = format_visit_message(['request_path' => '/' . str_repeat('a', 5000) . '.gif'] + $visit);
+check('TG message ≤ 4096 UTF-16 units with a huge pixel path', $u16($msg) <= 4096, $u16($msg) . ' units');
 
 // 3) Generated click JS must be syntactically valid (regression guard for the
 //    unclosed-IIFE bug). Needs node; skipped with a warning if absent.

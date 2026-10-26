@@ -130,6 +130,7 @@ function insert_visit(array $v): int {
     // the query string. Strict-mode MariaDB rejects over-long values with
     // "Data too long" (→ uncaught PDOException → HTTP 500, so a legit click
     // with long UTM params loses its redirect), so cut to the schema sizes.
+    // UA-derived browser_v / os are already cut by parse_ua().
     static $maxlen = ['forwarded_for' => 255, 'accept_lang' => 255, 'request_path' => 255, 'query_string' => 512];
     foreach ($maxlen as $c => $n) {
         if (isset($v[$c]) && is_string($v[$c]) && mb_strlen($v[$c], 'UTF-8') > $n) {

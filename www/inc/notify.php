@@ -41,6 +41,7 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
         }
     } else if (!empty($visit['request_path'])) {
         $rp = $visit['request_path'];
+        if (mb_strlen($rp) > 160) $rp = mb_substr($rp, 0, 157) . '...';
         if (!empty($visit['query_string'])) {
             $q = (string)$visit['query_string'];
             if (mb_strlen($q) > 160) $q = mb_substr($q, 0, 157) . '...';
@@ -149,11 +150,13 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
 
     $lines[] = '🕐 ' . date('Y-m-d H:i:s T');
     $msg = implode("\n", $lines);
-    // sendMessage caps text at 4096 UTF-16 code units. Every field above is
-    // already bounded, so this guard should never fire; if it somehow does, fall
-    // back to the complete <head> line (itself bounded) rather than slicing the
-    // assembled HTML mid-tag/entity, which Telegram's parser would reject.
-    if (mb_strlen($msg) > 4000) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
+    // sendMessage caps text at 4096 UTF-16 code units — count those, not code
+    // points: an emoji is two units, so mb_strlen() undercounts. Header-fed
+    // fields (Accept-Language, Client Hints, Sec-Fetch) are not length-bounded,
+    // so this can fire; then fall back to the complete <head> line (bounded:
+    // path and query are cut above) rather than slicing the assembled HTML
+    // mid-tag/entity, which Telegram's parser would reject.
+    if (strlen(mb_convert_encoding($msg, 'UTF-16LE', 'UTF-8')) / 2 > 4000) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
     return $msg;
 }
 

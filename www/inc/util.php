@@ -34,7 +34,7 @@ function is_trusted_proxy(string $ip): bool {
 function client_ip(): string {
     $remote = $_SERVER['REMOTE_ADDR'] ?? '';
 
-    // Forwarded headers (X-Forwarded-For / X-Real-IP / CF-Connecting-IP) are
+    // Forwarded headers (X-Forwarded-For / CF-Connecting-IP) are
     // attacker-controlled and only trustworthy when the direct peer is a known
     // reverse proxy. For any other (direct) connection, REMOTE_ADDR is the
     // only authoritative source — using it prevents IP spoofing.
@@ -67,11 +67,9 @@ function client_ip(): string {
         }
     }
 
-    $xr = $_SERVER['HTTP_X_REAL_IP'] ?? '';
-    if ($xr !== '' && filter_var($xr, FILTER_VALIDATE_IP)) {
-        return $xr;
-    }
-
+    // No X-Real-IP fallback: unlike an appended XFF hop it is a plain header,
+    // passed through from the client by any proxy that does not overwrite it,
+    // so it would let the client pick its own IP (and dodge the login guard).
     return $remote;
 }
 
@@ -173,6 +171,13 @@ function parse_ua(string $ua): array {
     if     (preg_match('~iPad|Tablet~', $ua))            $out['device']='tablet';
     elseif (preg_match('~Android(?!.*Mobile)~', $ua))    $out['device']='tablet';
     elseif (preg_match('~Mobile|Android|iPhone~', $ua))  $out['device']='mobile';
+
+    // Version and OS strings are copied from the attacker-controlled UA with no
+    // length bound ("Chrome/" + 100 digits). Cut them to the visits.browser_v /
+    // visits.os sizes: strict-mode MariaDB rejects the whole row as "Data too
+    // long". Both are ASCII here (digits, dots, fixed prefixes), so substr is safe.
+    $out['browser_v'] = substr($out['browser_v'], 0, 40);
+    $out['os']        = substr($out['os'], 0, 80);
     return $out;
 }
 

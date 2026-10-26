@@ -30,9 +30,12 @@ return [
         'base' => 'https://links.example.com',
         'tz'   => 'UTC',
     ],
-    // Reverse proxies whose forwarded IP headers (X-Forwarded-For / X-Real-IP /
+    // Reverse proxies whose forwarded IP headers (X-Forwarded-For /
     // CF-Connecting-IP) client_ip() is allowed to trust. For any peer NOT in
-    // this list, REMOTE_ADDR is used as-is (prevents IP spoofing).
+    // this list, REMOTE_ADDR is used as-is (prevents IP spoofing). A listed
+    // proxy must APPEND the client IP to X-Forwarded-For (Apache mod_proxy and
+    // Cloudflare do; nginx needs `proxy_set_header X-Forwarded-For
+    // $proxy_add_x_forwarded_for`). X-Real-IP is ignored.
     //
     // Leave empty for direct connections.
     'trusted_proxies' => [],
