@@ -4,7 +4,10 @@ declare(strict_types=1);
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
-ini_set('error_log', '/var/log/apache2/ip_logger.error.log');
+// A file of our own (created by lib/setup.sh): www-data cannot create files in
+// /var/log/apache2, and PHP then falls back to the FastCGI stderr stream, which
+// is gone after fastcgi_finish_request() — tg_send failures were silently lost.
+ini_set('error_log', '/var/log/ip_logger/error.log');
 
 $root = dirname(__DIR__);
 require_once $root . '/vendor/autoload.php';

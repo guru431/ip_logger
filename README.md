@@ -146,6 +146,9 @@ Follow-up при получении fingerprint:
 · 🎮 NVIDIA GeForce RTX 3060
 ```
 
+Доставка best-effort: сбой отправки (как и прочие ошибки приложения — БД, GeoIP) пишется в
+`/var/log/ip_logger/error.log` (каталог и logrotate создаёт `setup.sh`).
+
 ## Первичная установка нового хоста
 
 Команда деплоя (ниже) — это **post-deploy существующего** хоста: она исключает `vendor/`,

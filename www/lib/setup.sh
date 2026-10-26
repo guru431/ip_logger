@@ -40,6 +40,22 @@ chmod 600 "$ROOT/.iplog_db_pass" "$ROOT/inc/config.php"
 chmod +x "$ROOT/lib/"*.sh
 chmod o+x /var/www "$ROOT"
 
+# PHP error log (inc/bootstrap.php). Outside /var/log/apache2, where www-data
+# cannot create files; `su` is required by logrotate for a non-root-owned dir.
+install -d -o www-data -g adm -m 750 /var/log/ip_logger
+cat > /etc/logrotate.d/ip_logger <<'EOF'
+/var/log/ip_logger/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    su www-data adm
+    create 0640 www-data adm
+}
+EOF
+
 # init schema
 sudo -u www-data php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
 
