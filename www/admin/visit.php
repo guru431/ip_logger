@@ -38,7 +38,7 @@ header_html("visit #$id");
 <?php if ($r['forwarded_for']): ?><tr><th>x-forwarded-for</th><td><code><?= htmlspecialchars((string)$r['forwarded_for']) ?></code></td></tr><?php endif ?>
 <tr><th>geo</th><td><?= flag_emoji($r['country_code']) ?> <?= htmlspecialchars((string)$r['country_name']) ?>,
   <?= htmlspecialchars((string)$r['city']) ?> <span class="dim"><?= htmlspecialchars((string)$r['region']) ?></span>
-  <?php if ($r['latitude']): ?><br><a target="_blank" rel="noreferrer noopener" href="https://www.openstreetmap.org/?mlat=<?= $r['latitude'] ?>&mlon=<?= $r['longitude'] ?>&zoom=10"><?= $r['latitude'] ?>, <?= $r['longitude'] ?></a><?php endif ?></td></tr>
+  <?php if ($r['latitude'] !== null && $r['longitude'] !== null): ?><br><a target="_blank" rel="noreferrer noopener" href="https://www.openstreetmap.org/?mlat=<?= $r['latitude'] ?>&mlon=<?= $r['longitude'] ?>&zoom=10"><?= $r['latitude'] ?>, <?= $r['longitude'] ?></a><?php endif ?></td></tr>
 <tr><th>asn</th><td><?= htmlspecialchars((string)$r['asn_org']) ?><?php if ($r['asn']): ?> <span class="dim">AS<?= (int)$r['asn'] ?></span><?php endif ?></td></tr>
 <tr><th>UA</th><td><?= htmlspecialchars((string)$r['user_agent']) ?></td></tr>
 <tr><th>parsed</th><td><?= htmlspecialchars(($r['browser'] ?? '') . ' ' . ($r['browser_v'] ?? '')) ?> · <?= htmlspecialchars((string)$r['os']) ?> · <?= htmlspecialchars((string)$r['device']) ?></td></tr>

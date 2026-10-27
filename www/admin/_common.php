@@ -77,13 +77,15 @@ function admin_auth_or_login(): void {
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['login'])) {
         $u = (string)($_POST['user'] ?? '');
         $p = (string)($_POST['pass'] ?? '');
+        // password_verify() runs before the name check: short-circuiting on a
+        // wrong name would answer faster and confirm the admin name by timing.
         if (!csrf_verify()) {
             http_response_code(400);
             $err = 'Session expired — try again';
         } elseif (!login_attempt_allowed()) {
             http_response_code(429);
             $err = 'Too many failed logins — try again later';
-        } elseif ($u === $cfg['user'] && password_verify($p, $cfg['pass_hash'])) {
+        } elseif (password_verify($p, $cfg['pass_hash']) && hash_equals($cfg['user'], $u)) {
             login_fails_reset();
             session_regenerate_id(true);
             $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'seen' => time(), 'ip' => client_ip()];

@@ -29,6 +29,12 @@ function tg_send(string $html): bool {
     return true;
 }
 
+// sendMessage caps text at 4096 UTF-16 code units — count those, not code
+// points: an emoji is two units, so mb_strlen() undercounts.
+function tg_too_long(string $msg): bool {
+    return strlen(mb_convert_encoding($msg, 'UTF-16LE', 'UTF-8')) / 2 > 4000;
+}
+
 function format_visit_message(array $visit, ?array $slug_row = null): string {
     $kind  = $visit['kind'];
     $emoji = $kind === 'click' ? '🎯' : '👁';
@@ -150,13 +156,11 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
 
     $lines[] = '🕐 ' . date('Y-m-d H:i:s T');
     $msg = implode("\n", $lines);
-    // sendMessage caps text at 4096 UTF-16 code units — count those, not code
-    // points: an emoji is two units, so mb_strlen() undercounts. Header-fed
-    // fields (Accept-Language, Client Hints, Sec-Fetch) are not length-bounded,
-    // so this can fire; then fall back to the complete <head> line (bounded:
-    // path and query are cut above) rather than slicing the assembled HTML
-    // mid-tag/entity, which Telegram's parser would reject.
-    if (strlen(mb_convert_encoding($msg, 'UTF-16LE', 'UTF-8')) / 2 > 4000) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
+    // Header-fed fields (Accept-Language, Client Hints, Sec-Fetch) are not
+    // length-bounded, so this can fire; then fall back to the complete <head>
+    // line (bounded: path and query are cut above) rather than slicing the
+    // assembled HTML mid-tag/entity, which Telegram's parser would reject.
+    if (tg_too_long($msg)) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
     return $msg;
 }
 
@@ -185,9 +189,14 @@ function format_fingerprint_followup(int $visit_id, array $fp_row, array $hdrs =
     if (!empty($hdrs['sec-ch-ua-arch'])) {
         $arch = ch_unwrap($hdrs['sec-ch-ua-arch']);
         $bits_v = ch_unwrap($hdrs['sec-ch-ua-bitness'] ?? '');
-        if ($arch !== '') $bits[] = 'arch=' . tg_escape($arch . $bits_v);
+        if ($arch !== '') $bits[] = 'arch=' . tg_escape($arch . ($bits_v ? '/' . $bits_v : ''));
     }
 
     if (!$bits) return '';
-    return "🔬 <b>fp #{$visit_id}</b>\n" . implode("\n", array_map(fn($b) => '· ' . $b, $bits));
+    $head = "🔬 <b>fp #{$visit_id}</b>";
+    $msg = $head . "\n" . implode("\n", array_map(fn($b) => '· ' . $b, $bits));
+    // headless_signals (TEXT) and the Client Hints arrive from the client
+    // unbounded — same fallback as format_visit_message().
+    if (tg_too_long($msg)) $msg = $head . "\n⚠️ <i>(message truncated)</i>";
+    return $msg;
 }

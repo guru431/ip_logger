@@ -68,6 +68,12 @@ $msg = format_visit_message(['accept_lang' => str_repeat('😀', 2100)] + $visit
 check('TG message ≤ 4096 UTF-16 units with emoji (2 units each)', $u16($msg) <= 4096, $u16($msg) . ' units');
 $msg = format_visit_message(['request_path' => '/' . str_repeat('a', 5000) . '.gif'] + $visit);
 check('TG message ≤ 4096 UTF-16 units with a huge pixel path', $u16($msg) <= 4096, $u16($msg) . ' units');
+$msg = format_fingerprint_followup(1, ['headless_score' => 1, 'headless_signals' => str_repeat('x', 60000),
+    'cpu_cores' => null, 'memory_gb' => null]);
+check('fp follow-up ≤ 4096 UTF-16 units with huge headless_signals', $u16($msg) <= 4096, $u16($msg) . ' units');
+$msg = format_fingerprint_followup(1, ['cpu_cores' => null, 'memory_gb' => null],
+    ['sec-ch-ua-arch' => '"x86"', 'sec-ch-ua-bitness' => '"64"']);
+check('fp follow-up arch joins bitness with "/" like the visit message', str_contains($msg, 'arch=x86/64'), $msg);
 
 // 3) Generated click JS must be syntactically valid (regression guard for the
 //    unclosed-IIFE bug). Needs node; skipped with a warning if absent.
