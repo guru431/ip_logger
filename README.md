@@ -34,7 +34,7 @@ Tracking pixel and click tracker for self-hosted deployments.
 ## Файловая структура
 
 ```
-/var/www/ip_logger/                 (production, owner www-data)
+/var/www/ip_logger/                 (production, код принадлежит root, данные GeoIP — www-data)
 ├── i.gif                           1×1 transparent GIF89a
 ├── favicon.ico                     тот же GIF: браузеры сами просят /favicon.ico, визит не пишется
 ├── composer.json                   зависимости для vendor/ (geoip2)
@@ -42,10 +42,10 @@ Tracking pixel and click tracker for self-hosted deployments.
 ├── fp.php                          POST-приёмник JS fingerprint
 ├── robots.txt                      Disallow: /
 ├── .htaccess                       rewrite + защита /inc /vendor /lib /geoip
-├── .iplog_db_pass                  пароль к БД (chmod 600, www-data)
+├── .iplog_db_pass                  пароль к БД (www-data; политика прав — ниже)
 ├── inc/
 │   ├── bootstrap.php               загрузка config + autoload + util
-│   ├── config.php                  токены, креды (chmod 600)
+│   ├── config.php                  токены, креды (www-data; политика прав — ниже)
 │   ├── db.php                      PDO + миграции схемы (db_init_schema)
 │   ├── geo.php                     обёртка над GeoIp2\Database\Reader
 │   ├── notify.php                  TG sendMessage + форматирование
@@ -69,8 +69,12 @@ Tracking pixel and click tracker for self-hosted deployments.
 
 ```
 /etc/cron.d/ip_logger_mmdb
-17 4 2 * * root /var/www/ip_logger/lib/mmdb_update.sh
+17 4 2 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh
 ```
+
+Cron устанавливает `setup.sh`. Updater отказывается работать от root, скачивает во временный
+каталог с непредсказуемым именем и правами `700` внутри `geoip/`, проверяет размер/маркер MMDB и
+атомарно заменяет каждую базу отдельно. Сбой одного скачивания сохраняет прежнюю базу и не мешает второму.
 
 ## Схема БД
 
@@ -109,12 +113,14 @@ https://links.example.com/promo1
 ## Безопасность
 
 - `inc/config.php` и файл пароля БД должны быть доступны только доверенным пользователям и процессу PHP.
+- Код закреплён за root; `setup.sh` сохраняет режимы и группы общего дерева, исключая секреты и `geoip/`
+  из смены владельца. Ежемесячный updater запускается от www-data, поэтому запись в GeoIP не даёт прав root.
 - DB пользователь `iplog` имеет права только на `ip_logger.*`
 - `<DirectoryMatch>` блокирует прямой HTTP-доступ к `inc/`, `geoip/`, `vendor/`, `lib/`
 - Админка: bcrypt + session, IP-binding + идл/абсолютный TTL сессии (2 ч / 24 ч), CSRF-токен на
   всех POST, выход — тоже POST, мутации slug-ов через POST→303→GET. После 5 неудачных входов с IP —
   блокировка на 15 мин (`login_fails`); снять раньше — `DELETE FROM login_fails`. Смена пароля
-  действующие сессии не отзывает (ограничены только TTL) — см. FINDINGS/owner-решение.
+  действующие сессии не отзывает (ограничены только TTL).
 - Query-строка перед записью и отправкой в TG чистится от значений чувствительных ключей
   (`token/key/secret/password/...`) — `redact_query()`; маркеры рассылки остаются как есть.
 - `robots.txt: Disallow /`
@@ -151,16 +157,18 @@ Follow-up при получении fingerprint:
 
 ## Первичная установка нового хоста
 
-Команда деплоя (ниже) — это **post-deploy существующего** хоста: она исключает `vendor/`,
-`composer.*`, `geoip/` и секреты, а `setup.sh` чинит только права и схему. На чистом хосте эти
+Команда деплоя выше — это **post-deploy существующего** хоста: она исключает `vendor/`,
+`composer.*`, `geoip/` и секреты, а `setup.sh` настраивает владельцев, cron и схему. На чистом хосте эти
 предпосылки надо создать вручную **до** первого деплоя:
 
 1. MariaDB: база `ip_logger` + пользователь `iplog` с правами только на `ip_logger.*`.
 2. `inc/config.php` ← скопировать из `config.php.example`, вписать TG-токен/chat_id (или через
    `IP_LOGGER_TG_*`); `.iplog_db_pass` ← пароль `iplog` (оба chmod 600 www-data).
 3. `composer install` в веб-корне → `vendor/` (пакет `geoip2/geoip2`).
-4. `geoip/`: первый прогон `lib/mmdb_update.sh` (или скачать `dbip-city/asn` вручную).
-5. cron `/etc/cron.d/ip_logger_mmdb` (см. раздел Cron).
+4. `geoip/`: создать через `install -d -o www-data -g www-data -m 0750 /var/www/ip_logger/geoip`,
+   первый прогон — `sudo -u www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh`
+   (или скачать `dbip-city/asn` вручную и отдать файлы www-data).
+5. cron `/etc/cron.d/ip_logger_mmdb` создаст `setup.sh` (см. раздел Cron).
 
 Затем обычный деплой из `www/` + `setup.sh` (на первой установке он сгенерирует пароль админки в
 `/etc/ip_logger/admin_pass`). `composer.lock` в git не хранится — точная фиксация версий зависимостей
@@ -170,7 +178,9 @@ Follow-up при получении fingerprint:
 
 Быстрый локальный smoke без БД/сети/браузера: `php tests/smoke.php` (php -l всех файлов `www/`,
 контракты `parse_ua`/`tg_escape`/`redact_query`/`client_ip`, лимит длины TG-сообщения, синтаксис
-генерируемого клик-JS через `node --check`).
+генерируемого клик-JS через `node --check`, регрессии fingerprint/query/NULL browser_v и GeoIP/setup).
+Отдельные проверки: `php -d max_execution_time=30 tests/regressions.php` и
+`timeout 30 /bin/bash tests/maintenance.sh` (Windows: Git Bash; Debian: `/bin/bash`).
 Запускать перед деплоем. MariaDB, браузерный редирект и реальная доставка TG — ручные integration-проверки.
 
 ## Что НЕ в git

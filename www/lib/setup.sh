@@ -10,6 +10,25 @@ ADMIN_USER=${ADMIN_USER:-admin}
 ADMIN_PASS=${ADMIN_PASS:-}
 GENERATED=
 
+# Code deployed by root must not be handed back to the web account. Preserve
+# modes and groups, and leave secrets and the GeoIP data untouched.
+find "$ROOT" \( -path "$ROOT/geoip" -o -path "$ROOT/inc/config.php" -o -path "$ROOT/.iplog_db_pass" \) \
+    -prune -o -exec chown -h root {} +
+if [ -L "$ROOT/geoip" ]; then
+    printf '%s\n' 'Refusing a symlink for the writable GeoIP directory.' >&2
+    exit 1
+fi
+install -d -o www-data -g www-data -m 750 "$ROOT/geoip"
+
+# No recurring root execution of code stored in the shared web tree. /bin/bash
+# also avoids relying on the checkout/tar preserving an executable bit.
+cat > /etc/cron.d/ip_logger_mmdb <<'EOF'
+# Refresh dbip GeoIP databases on the 2nd of each month.
+17 4 2 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh
+EOF
+chown root:root /etc/cron.d/ip_logger_mmdb
+chmod 644 /etc/cron.d/ip_logger_mmdb
+
 if [ -z "$ADMIN_PASS" ] && grep -qF "'<bcrypt-hash>'" "$ROOT/inc/config.php"; then
     ADMIN_PASS=$(openssl rand -hex 16)
     GENERATED=1
@@ -30,15 +49,6 @@ if [ -n "$ADMIN_PASS" ]; then
     # Via env, not argv: argv is visible to every local user in `ps`.
     IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "$ADMIN_USER"
 fi
-
-# permissions
-chown -R www-data:www-data "$ROOT"
-find "$ROOT" -type d -exec chmod 750 {} \;
-find "$ROOT" -type f -name '*.php' -exec chmod 640 {} \;
-chmod 644 "$ROOT/i.gif" "$ROOT/robots.txt" "$ROOT/.htaccess"
-chmod 600 "$ROOT/.iplog_db_pass" "$ROOT/inc/config.php"
-chmod +x "$ROOT/lib/"*.sh
-chmod o+x /var/www "$ROOT"
 
 # PHP error log (inc/bootstrap.php). Outside /var/log/apache2, where www-data
 # cannot create files; `su` is required by logrotate for a non-root-owned dir.

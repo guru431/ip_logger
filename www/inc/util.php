@@ -111,7 +111,7 @@ function redact_query(?string $qs): ?string {
     if ($qs === null || $qs === '') return $qs;
     static $secret = '~^(token|key|secret|password|passwd|pwd|auth|apikey|api_key|access_token|session|sig|signature)$~i';
     $out = [];
-    foreach (explode('&', $qs) as $pair) {
+    foreach (preg_split('~[&;]~', $qs) as $pair) {
         $kv = explode('=', $pair, 2);
         if (count($kv) === 2 && preg_match($secret, (string)urldecode($kv[0]))) {
             $kv[1] = 'REDACTED';

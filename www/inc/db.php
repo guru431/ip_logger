@@ -169,6 +169,10 @@ function attach_fingerprint(int $visit_id, array $fp): int {
         if (!is_numeric($v) || (float)$v < 0) return null;
         return min((float)$v, $max);
     };
+    // Ignore structured list entries instead of warning/aborting the entire
+    // fingerprint. Older clients may also send these fields as plain strings.
+    $text = fn($v) => is_scalar($v) ? (string)$v : '';
+    $list = fn($v) => is_array($v) ? implode(',', array_map($text, array_filter($v, 'is_scalar'))) : $text($v);
     $I32 = 2147483647;
     $scr = (isset($fp['scr']) && is_array($fp['scr'])) ? $fp['scr'] : [];
     $cols = [
@@ -176,7 +180,7 @@ function attach_fingerprint(int $visit_id, array $fp): int {
         'canvas_hash'      => $hex($fp['canvas']    ?? null),
         'webgl_hash'       => $hex($fp['webglHash'] ?? null),
         'audio_hash'       => $hex($fp['audio']     ?? null),
-        'timezone'         => isset($fp['tz']) ? mb_substr((string)$fp['tz'], 0, 64, 'UTF-8') : null,
+        'timezone'         => isset($fp['tz']) ? mb_substr($text($fp['tz']), 0, 64, 'UTF-8') : null,
         'timezone_offset'  => $int($fp['tzOff'] ?? null, -$I32, $I32),
         'screen_w'         => $int($scr[0] ?? null, 0, $I32),
         'screen_h'         => $int($scr[1] ?? null, 0, $I32),
@@ -186,16 +190,16 @@ function attach_fingerprint(int $visit_id, array $fp): int {
         'pixel_ratio'      => $dec($fp['dpr'] ?? null, 999.99),
         'cpu_cores'        => $int($fp['cores'] ?? null, 0, $I32),
         'memory_gb'        => $dec($fp['mem'] ?? null, 999.9),
-        'platform'         => isset($fp['plat']) ? mb_substr((string)$fp['plat'], 0, 64, 'UTF-8') : null,
-        'languages'        => isset($fp['langs']) ? mb_substr(is_array($fp['langs']) ? implode(',', $fp['langs']) : (string)$fp['langs'], 0, 255, 'UTF-8') : null,
-        'webgl_vendor'     => isset($fp['gpu'][0]) ? mb_substr((string)$fp['gpu'][0], 0, 120, 'UTF-8') : null,
-        'webgl_renderer'   => isset($fp['gpu'][1]) ? mb_substr((string)$fp['gpu'][1], 0, 255, 'UTF-8') : null,
-        'fonts'            => isset($fp['fonts']) ? (is_array($fp['fonts']) ? implode(',', $fp['fonts']) : (string)$fp['fonts']) : null,
+        'platform'         => isset($fp['plat']) ? mb_substr($text($fp['plat']), 0, 64, 'UTF-8') : null,
+        'languages'        => isset($fp['langs']) ? mb_substr($list($fp['langs']), 0, 255, 'UTF-8') : null,
+        'webgl_vendor'     => isset($fp['gpu'][0]) ? mb_substr($text($fp['gpu'][0]), 0, 120, 'UTF-8') : null,
+        'webgl_renderer'   => isset($fp['gpu'][1]) ? mb_substr($text($fp['gpu'][1]), 0, 255, 'UTF-8') : null,
+        'fonts'            => isset($fp['fonts']) ? $list($fp['fonts']) : null,
         'touch_points'     => $int($fp['touch'] ?? null, 0, $I32),
         'cookies_enabled'  => isset($fp['cookies']) ? (int)(bool)$fp['cookies'] : null,
-        'do_not_track'     => isset($fp['dnt']) ? mb_substr((string)$fp['dnt'], 0, 8, 'UTF-8') : null,
+        'do_not_track'     => isset($fp['dnt']) ? mb_substr($text($fp['dnt']), 0, 8, 'UTF-8') : null,
         'headless_score'   => $int($fp['hl'] ?? null, 0, 127),
-        'headless_signals' => isset($fp['hlSig']) ? (is_array($fp['hlSig']) ? implode(',', $fp['hlSig']) : (string)$fp['hlSig']) : null,
+        'headless_signals' => isset($fp['hlSig']) ? $list($fp['hlSig']) : null,
         'raw_json'         => json_encode($fp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
     ];
     $names = array_keys($cols);

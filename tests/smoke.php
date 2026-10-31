@@ -94,5 +94,16 @@ if (preg_match('~<script>(.*?)</script>~s', $src, $m)) {
     check('extract <script> from index.php', false, 'no <script> block found');
 }
 
+echo "[4] input and maintenance regressions\n";
+exec(escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 '
+    . escapeshellarg(__DIR__ . '/regressions.php') . ' 2>&1', $out, $rc);
+check('input regressions', $rc === 0, implode("\n", $out));
+$out = [];
+$bash = PHP_OS_FAMILY === 'Windows' ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash';
+$maintenance = str_replace('\\', '/', __DIR__ . '/maintenance.sh');
+exec(escapeshellarg($bash) . ' -c ' . escapeshellarg('timeout 30 /bin/bash ' . $maintenance)
+    . ' 2>&1', $out, $rc);
+check('maintenance regressions (30 s timeout)', $rc === 0, implode("\n", $out));
+
 echo $fail === 0 ? "\nALL PASS\n" : "\n$fail FAILURE(S)\n";
 exit($fail === 0 ? 0 : 1);
