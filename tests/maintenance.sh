@@ -12,10 +12,13 @@ export IPLOG_TEST_MODE=ok
 # Substitute only the fixed deployment path, leaving the production body intact.
 script=$(< "${1:-$project/www/lib/mmdb_update.sh}")
 script=${script/'GEO_DIR="/var/www/ip_logger/geoip"'/'GEO_DIR="$IPLOG_TEST_GEO"'}
+validator_line='VALIDATOR="$(dirname "$(realpath "$0")")/check_mmdb.php"'
+script=${script/"$validator_line"/"VALIDATOR=\"$project/www/lib/check_mmdb.php\""}
 printf '%s\n' "$script" > "$fixture/updater.sh"
 export IPLOG_TEST_SCRIPT="$fixture/updater.sh"
 printf 'MaxMind.com' > "$IPLOG_TEST_PAYLOAD"
 head -c 100000 /dev/zero >> "$IPLOG_TEST_PAYLOAD"
+export IPLOG_TEST_FIXTURES="$project/tests/fixtures"
 
 cat > "$fixture/bin/curl" <<'EOF'
 #!/bin/bash
@@ -23,9 +26,13 @@ if [[ "$*" == *dbip-city-* ]]; then
     case "$IPLOG_TEST_MODE" in
         fail) exit 22 ;;
         invalid) printf 'not an MMDB'; exit 0 ;;
+        garbage) cat "$IPLOG_TEST_PAYLOAD"; exit 0 ;;
+        wrongtype) cat "$IPLOG_TEST_FIXTURES/asn.mmdb"; exit 0 ;;
     esac
+    cat "$IPLOG_TEST_FIXTURES/city.mmdb"
+else
+    cat "$IPLOG_TEST_FIXTURES/asn.mmdb"
 fi
-cat "$IPLOG_TEST_PAYLOAD"
 EOF
 cat > "$fixture/bin/gunzip" <<'EOF'
 #!/bin/bash
@@ -71,11 +78,11 @@ if ! printf 'untouched\n' | cmp -s - "$IPLOG_TEST_CANARY"; then
     exit 1
 fi
 [ "$result" -eq 0 ] || { printf 'FAIL: updater exited %s\n' "$result" >&2; exit 1; }
-cmp "$IPLOG_TEST_PAYLOAD" "$IPLOG_TEST_GEO/dbip-city.mmdb"
-cmp "$IPLOG_TEST_PAYLOAD" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
+cmp "$IPLOG_TEST_FIXTURES/city.mmdb" "$IPLOG_TEST_GEO/dbip-city.mmdb"
+cmp "$IPLOG_TEST_FIXTURES/asn.mmdb" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
 printf '  ok   staging links cannot overwrite another file\n'
 
-for IPLOG_TEST_MODE in fail invalid; do
+for IPLOG_TEST_MODE in fail invalid garbage wrongtype; do
     export IPLOG_TEST_MODE
     printf 'previous city\n' > "$IPLOG_TEST_GEO/dbip-city.mmdb"
     printf 'previous ASN\n' > "$IPLOG_TEST_GEO/dbip-asn.mmdb"
@@ -84,7 +91,7 @@ for IPLOG_TEST_MODE in fail invalid; do
         exit 1
     fi
     [ "$(< "$IPLOG_TEST_GEO/dbip-city.mmdb")" = 'previous city' ]
-    cmp "$IPLOG_TEST_PAYLOAD" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
+    cmp "$IPLOG_TEST_FIXTURES/asn.mmdb" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
     printf '  ok   %s city keeps previous DB and still updates ASN\n' "$IPLOG_TEST_MODE"
 done
 if compgen -G "$IPLOG_TEST_GEO/.update.*" > /dev/null; then

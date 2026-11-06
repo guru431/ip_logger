@@ -20,7 +20,8 @@ $raw = file_get_contents('php://input') ?: '';
 if (strlen($raw) > 65536) { http_response_code(413); echo '{"ok":false}'; exit; }
 
 $body = json_decode($raw, true);
-if (!is_array($body) || empty($body['v']) || empty($body['fp']) || !is_array($body['fp'])) {
+if (!is_array($body) || empty($body['v']) || empty($body['fp']) || !is_array($body['fp'])
+    || json_encode($body) === false) {
     http_response_code(400);
     echo json_encode(['ok' => false, 'err' => 'bad_body']);
     exit;
@@ -61,6 +62,7 @@ try {
     $fp_id = attach_fingerprint($visit_id, $body['fp']);
     $pdo->commit();
 } catch (\Throwable $e) {
+    log_db_error('fingerprint write failed', $e);
     if ($pdo->inTransaction()) $pdo->rollBack();
     http_response_code(500);
     echo json_encode(['ok' => false, 'err' => 'db']);

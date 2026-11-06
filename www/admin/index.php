@@ -27,6 +27,10 @@ $st = db()->prepare($sql);
 $st->execute($args);
 $rows = $st->fetchAll();
 
+$st = db()->prepare('SELECT COUNT(*) FROM visits v WHERE ' . implode(' AND ', $where));
+$st->execute($args);
+$matched = (int)$st->fetchColumn();
+
 $tot = (int)db()->query('SELECT COUNT(*) FROM visits')->fetchColumn();
 $today = (int)db()->query('SELECT COUNT(*) FROM visits WHERE ts >= CURRENT_DATE')->fetchColumn();
 
@@ -46,7 +50,7 @@ header_html('visits');
     <button>filter</button>
     <a class="btn" href="/admin/" style="padding:5px 8px;background:#444;text-decoration:none;border-radius:3px;color:#ddd">reset</a>
   </form>
-  <span class="dim">total: <b><?= $tot ?></b> | today: <b><?= $today ?></b> | shown: <b><?= count($rows) ?></b></span>
+  <span class="dim">total (all): <b><?= $tot ?></b> | today (all): <b><?= $today ?></b> | matched: <b><?= $matched ?></b> | shown: <b><?= count($rows) ?></b></span>
 </div>
 
 <table>

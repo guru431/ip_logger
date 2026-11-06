@@ -88,7 +88,7 @@ function all_request_headers(): array {
         if (strncmp($k, 'HTTP_', 5) === 0) {
             $name = strtolower(str_replace('_', '-', substr($k, 5)));
             if (isset($deny[$name])) continue;
-            $h[$name] = (string)$v;
+            $h[$name] = $name === 'referer' ? redact_url((string)$v) : (string)$v;
         }
     }
     foreach (['CONTENT_TYPE', 'CONTENT_LENGTH'] as $k) {
@@ -113,12 +113,64 @@ function redact_query(?string $qs): ?string {
     $out = [];
     foreach (preg_split('~[&;]~', $qs) as $pair) {
         $kv = explode('=', $pair, 2);
-        if (count($kv) === 2 && preg_match($secret, (string)urldecode($kv[0]))) {
+        $root = explode('[', urldecode($kv[0]), 2)[0];
+        if (count($kv) === 2 && preg_match($secret, $root)) {
             $kv[1] = 'REDACTED';
         }
         $out[] = implode('=', $kv);
     }
     return implode('&', $out);
+}
+
+function redact_url(?string $url): ?string {
+    if ($url === null || $url === '') return $url;
+    // Keep the URL structure intact; only stored/displayed copies are scrubbed.
+    $parts = explode('#', $url, 2);
+    $query = explode('?', $parts[0], 2);
+    if (count($query) === 2) $parts[0] = $query[0] . '?' . redact_query($query[1]);
+    return implode('#', $parts);
+}
+
+function log_db_error(string $context, Throwable $e): void {
+    // PDO messages can contain SQL values (including URLs or fingerprints).
+    // SQLSTATE and the driver code give diagnostics without retaining inputs.
+    $driver = $e instanceof PDOException ? ($e->errorInfo[1] ?? 'unknown') : 'none';
+    error_log($context . ': ' . get_class($e) . ' code=' . $e->getCode() . ' driver=' . $driver);
+}
+
+function local_target_slug(string $url, string $base): ?string {
+    $u = parse_url($url);
+    $b = parse_url($base);
+    if (!$u || !$b || !isset($u['host'], $b['host'])) return null;
+    if (strtolower(rtrim($u['host'], '.')) !== strtolower(rtrim($b['host'], '.'))) return null;
+    if (!in_array(strtolower($u['scheme'] ?? ''), ['http', 'https'], true)) return null;
+    $port = $u['port'] ?? (strtolower($u['scheme']) === 'https' ? 443 : 80);
+    $basePort = $b['port'] ?? (strtolower($b['scheme'] ?? '') === 'https' ? 443 : 80);
+    // Default HTTP/HTTPS ports on the configured host both reach this service.
+    if ($port !== $basePort && !(in_array($port, [80, 443], true) && in_array($basePort, [80, 443], true))) return null;
+    // Browsers resolve dot segments before the next request, including %2e.
+    $segments = [];
+    foreach (explode('/', rawurldecode($u['path'] ?? '')) as $segment) {
+        if ($segment === '..') { array_pop($segments); continue; }
+        if ($segment !== '' && $segment !== '.') $segments[] = $segment;
+    }
+    $path = implode('/', $segments);
+    return preg_match('~^[A-Za-z0-9_-]{3,32}$~', $path) ? strtolower($path) : null;
+}
+
+function slug_target_cycles(string $slug, string $target, string $base, array $rows): bool {
+    // Slugs are ASCII and MariaDB's unicode_ci key comparison ignores case.
+    $targets = [];
+    foreach ($rows as $row) $targets[strtolower($row['slug'])] = $row['target_url'];
+    $targets[strtolower($slug)] = $target;
+    $seen = [strtolower($slug) => true];
+    while (($next = local_target_slug($target, $base)) !== null) {
+        if (isset($seen[$next])) return true;
+        if (!isset($targets[$next])) return false;
+        $seen[$next] = true;
+        $target = $targets[$next];
+    }
+    return false;
 }
 
 function looks_like_proxy(array $headers): bool {

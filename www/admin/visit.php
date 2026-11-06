@@ -52,7 +52,7 @@ header_html("visit #$id");
 <tr><th>canvas</th><td><code><?= htmlspecialchars((string)$r['canvas_hash']) ?></code></td></tr>
 <tr><th>webgl</th><td><?= htmlspecialchars((string)$r['webgl_vendor']) ?> / <?= htmlspecialchars((string)$r['webgl_renderer']) ?></td></tr>
 <tr><th>audio</th><td><code><?= htmlspecialchars((string)$r['audio_hash']) ?></code></td></tr>
-<tr><th>screen</th><td><?php if ($r['screen_w'] === null): ?><span class="dim">—</span><?php else: ?><?= (int)$r['screen_w'] ?>×<?= (int)$r['screen_h'] ?> (avail <?= (int)$r['avail_w'] ?>×<?= (int)$r['avail_h'] ?>) @<?= $dash($r['pixel_ratio']) ?>x · depth <?= $dash($r['color_depth']) ?><?php endif ?></td></tr>
+<tr><th>screen</th><td><?= $dash($r['screen_w']) ?>×<?= $dash($r['screen_h']) ?> (avail <?= $dash($r['avail_w']) ?>×<?= $dash($r['avail_h']) ?>) @<?= $dash($r['pixel_ratio']) ?>x · depth <?= $dash($r['color_depth']) ?></td></tr>
 <tr><th>cpu/ram</th><td><?= $dash($r['cpu_cores']) ?> cores / <?= $dash($r['memory_gb']) ?> GB</td></tr>
 <tr><th>platform</th><td><?= $dash($r['platform']) ?></td></tr>
 <tr><th>languages</th><td><?= $dash($r['languages']) ?></td></tr>

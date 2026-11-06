@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS slugs (
     slug VARCHAR(32) NOT NULL UNIQUE,
     target_url TEXT NOT NULL,
     label VARCHAR(255) DEFAULT NULL,
+    public_title VARCHAR(120) DEFAULT NULL,
+    public_description VARCHAR(300) DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     expires_at TIMESTAMP NULL DEFAULT NULL,
     enabled TINYINT(1) DEFAULT 1,
@@ -108,17 +110,27 @@ SQL;
         $stmt = trim($stmt);
         if ($stmt !== '') $pdo->exec($stmt);
     }
+    // Idempotent migration for hosts installed before public link previews.
+    $pdo->exec('ALTER TABLE slugs ADD COLUMN IF NOT EXISTS public_title VARCHAR(120) DEFAULT NULL, ADD COLUMN IF NOT EXISTS public_description VARCHAR(300) DEFAULT NULL');
 }
 
 function find_slug(string $slug): ?array {
     $st = db()->prepare(
-        "SELECT id, slug, target_url, label, enabled, expires_at
+        "SELECT id, slug, target_url, label, public_title, public_description, enabled, expires_at
          FROM slugs WHERE slug = ? AND enabled = 1
            AND (expires_at IS NULL OR expires_at > NOW())"
     );
     $st->execute([$slug]);
     $row = $st->fetch();
     return $row ?: null;
+}
+
+function slug_has_cycle(string $slug, string $target): bool {
+    $base = $GLOBALS['CFG']['site']['base'];
+    if (local_target_slug($target, $base) === null) return false;
+    // Include disabled/expired links: re-enabling one must not create a cycle.
+    $rows = db()->query('SELECT slug, target_url FROM slugs')->fetchAll();
+    return slug_target_cycles($slug, $target, $base, $rows);
 }
 
 function increment_slug_visits(int $id): void {
@@ -151,6 +163,7 @@ function insert_visit(array $v): int {
 }
 
 function attach_fingerprint(int $visit_id, array $fp): int {
+    $raw_json = json_encode($fp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
     // Hashes come from an unauthenticated POST: accept hex only (the admin
     // panel prints them) and cut to the CHAR(16) columns — the client sends
     // 32 chars, which strict-mode MariaDB rejects as "Data too long".
@@ -161,12 +174,12 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     // INSERT — fingerprint and Telegram follow-up lost, client gets 500. Coerce
     // to null when non-numeric, clamp to the signed column range otherwise.
     $int = function ($v, int $min, int $max) {
-        if (!is_numeric($v)) return null;
-        $n = (int)$v;
-        return $n < $min ? $min : ($n > $max ? $max : $n);
+        if (!is_numeric($v) || !is_finite((float)$v)) return null;
+        $n = (float)$v;
+        return $n < $min ? $min : ($n > $max ? $max : (int)$n);
     };
     $dec = function ($v, float $max) {
-        if (!is_numeric($v) || (float)$v < 0) return null;
+        if (!is_numeric($v) || !is_finite((float)$v) || (float)$v < 0) return null;
         return min((float)$v, $max);
     };
     // Ignore structured list entries instead of warning/aborting the entire
@@ -200,7 +213,7 @@ function attach_fingerprint(int $visit_id, array $fp): int {
         'do_not_track'     => isset($fp['dnt']) ? mb_substr($text($fp['dnt']), 0, 8, 'UTF-8') : null,
         'headless_score'   => $int($fp['hl'] ?? null, 0, 127),
         'headless_signals' => isset($fp['hlSig']) ? $list($fp['hlSig']) : null,
-        'raw_json'         => json_encode($fp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
+        'raw_json'         => $raw_json,
     ];
     $names = array_keys($cols);
     $sql = 'INSERT INTO fingerprints (' . implode(',', $names) . ') VALUES (' . implode(',', array_fill(0, count($names), '?')) . ')';

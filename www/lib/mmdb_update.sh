@@ -3,6 +3,7 @@
 set -euo pipefail
 
 GEO_DIR="/var/www/ip_logger/geoip"
+VALIDATOR="$(dirname "$(realpath "$0")")/check_mmdb.php"
 M=$(date +%Y-%m)
 LOG_TAG="ip_logger_mmdb"
 
@@ -25,17 +26,14 @@ for kind in city asn; do
     final="${GEO_DIR}/dbip-${kind}.mmdb"
 
     if curl -sfL -m 90 "$url" | gunzip > "$tmp"; then
-        # A 200 + valid gzip does not mean valid content: a provider error page
-        # gzipped would unpack fine and overwrite the working DB. Require the
-        # MaxMind-DB metadata marker ("MaxMind.com") and a plausible size before
-        # publishing. Files are created as www-data:0644 inside the private
-        # directory, so the atomic mv exposes no wrong-permission window.
-        if [ "$(stat -c%s "$tmp")" -ge 100000 ] && grep -qa 'MaxMind.com' "$tmp"; then
+        # Decode metadata and real lookup records using the installed Reader.
+        # A large file with an ASCII marker is not evidence of a valid MMDB.
+        if php "$VALIDATOR" "$tmp" "$kind"; then
             mv -f "$tmp" "$final"
             logger -t "$LOG_TAG" "ok ${kind} $(stat -c%s "$final") bytes"
         else
             rm -f "$tmp"
-            logger -t "$LOG_TAG" "invalid ${kind} (not an MMDB or too small) — kept previous"
+            logger -t "$LOG_TAG" "invalid ${kind} (Reader validation failed) — kept previous"
             failed=1
         fi
     else

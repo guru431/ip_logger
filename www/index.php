@@ -44,7 +44,7 @@ function handle_pixel(string $path, string $qs): void {
         'forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
         'user_agent'    => $ua,
         'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
-        'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
+        'referer'       => redact_url($_SERVER['HTTP_REFERER'] ?? null),
         'request_path'  => '/' . $path,
         'query_string'  => $qs !== '' ? redact_query($qs) : null,
         'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
@@ -70,7 +70,17 @@ function handle_pixel(string $path, string $qs): void {
 }
 
 function handle_click(string $slug, string $qs): void {
-    $row = find_slug($slug);
+    try {
+        $row = find_slug($slug);
+        if ($row && slug_has_cycle($row['slug'], $row['target_url'])) {
+            http_response_code(409);
+            return;
+        }
+    } catch (\Throwable $e) {
+        log_db_error('click target lookup failed', $e);
+        http_response_code(503);
+        return;
+    }
     if (!$row) { http_response_code(404); exit; }
 
     $ip = client_ip();
@@ -82,13 +92,13 @@ function handle_click(string $slug, string $qs): void {
     $visit = [
         'kind'          => 'click',
         'slug'          => $slug,
-        'target_url'    => $row['target_url'],
+        'target_url'    => redact_url($row['target_url']),
         'ip'            => ip_to_binary($ip),
         'ip_str'        => $ip,
         'forwarded_for' => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
         'user_agent'    => $ua,
         'accept_lang'   => $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null,
-        'referer'       => $_SERVER['HTTP_REFERER'] ?? null,
+        'referer'       => redact_url($_SERVER['HTTP_REFERER'] ?? null),
         'request_path'  => '/' . $slug,
         'query_string'  => $qs !== '' ? redact_query($qs) : null,
         'headers_json'  => json_encode($headers, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE),
@@ -117,7 +127,7 @@ function handle_click(string $slug, string $qs): void {
         }
     }
 
-    serve_click_html($id, $row['target_url']);
+    serve_click_html($id, $row['target_url'], $row['public_title'] ?? null, $row['public_description'] ?? null);
     fastcgi_finish_request_safe();
 
     try {
@@ -152,7 +162,7 @@ function serve_pixel(string $path): void {
     echo $bin;
 }
 
-function serve_click_html(int $visit_id, string $target): void {
+function serve_click_html(int $visit_id, string $target, ?string $public_title = null, ?string $public_description = null): void {
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store, no-cache');
     // Accept-CH — Chrome attaches hints to subsequent requests to this origin (e.g. /fp.php).
@@ -163,12 +173,22 @@ function serve_click_html(int $visit_id, string $target): void {
     // JSON_HEX_*: a "</script>" inside the URL must not close the script tag.
     $target_js = json_encode($target, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $target_safe = htmlspecialchars($target, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $has_title = $public_title !== null && $public_title !== '';
+    $has_description = $public_description !== null && $public_description !== '';
     ?><!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>Loading…</title>
+<title><?= htmlspecialchars($has_title ? $public_title : 'Loading…', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?></title>
+<?php if ($has_title): ?>
+<meta property="og:title" content="<?= htmlspecialchars($public_title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?>">
+<meta property="og:type" content="website">
+<?php endif ?>
+<?php if ($has_description): ?>
+<meta name="description" content="<?= htmlspecialchars($public_description, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?>">
+<meta property="og:description" content="<?= htmlspecialchars($public_description, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?>">
+<?php endif ?>
 <style>html,body{margin:0;background:#fafafa;font-family:system-ui,sans-serif;color:#888}
 .c{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:14px}</style>
 </head><body>
@@ -192,8 +212,7 @@ async function hash(s){
     let h=5381;for(let i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))>>>0;return h.toString(16).padStart(8,'0');
   }
 }
-async function collect(){
-  const fp = {};
+async function collect(fp){
   try { fp.tz = Intl.DateTimeFormat().resolvedOptions().timeZone } catch(e){}
   fp.tzOff = new Date().getTimezoneOffset();
   fp.scr = [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth];
@@ -227,8 +246,8 @@ async function collect(){
       fp.webglHash = await hash([gl.getParameter(gl.VERSION), gl.getParameter(gl.SHADING_LANGUAGE_VERSION), v, r].join('|'));
     }
   } catch(e){}
-  // audio
-  try {
+  // Audio runs independently: its promise may never settle in some browsers.
+  const audio = (async () => { try {
     const Ctor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     if (Ctor) {
       const ac = new Ctor(1, 5000, 44100);
@@ -241,7 +260,7 @@ async function collect(){
       for (let i = 4500; i < 5000; i++) sum += Math.abs(data[i]);
       fp.audio = await hash(sum.toString());
     }
-  } catch(e){}
+  } catch(e){} })();
   // headless
   const sig = [];
   if (navigator.webdriver) sig.push('webdriver');
@@ -267,6 +286,7 @@ async function collect(){
     });
     fp.fonts = detected;
   } catch(e){}
+  await audio;
   return fp;
 }
 async function send(fp){
@@ -280,9 +300,9 @@ async function send(fp){
   } catch(e){}
 }
 (async () => {
-  let fp = {};
-  try { fp = await withTimeout(collect(), 1000) || {to:1} } catch(e){ fp = {err:String(e).slice(0,200)} }
-  send(fp);  // fire-and-forget; keepalive lets the POST outlive navigation
+  const fp = {};
+  try { if (!await withTimeout(collect(fp), 1000)) fp.to = 1 } catch(e){ fp.err = String(e).slice(0,200) }
+  send({...fp}); // Snapshot partial results; keepalive outlives navigation.
   go();      // redirect once the fingerprint is on its way — setTimeout above is the hard fallback
 })();
 </script>

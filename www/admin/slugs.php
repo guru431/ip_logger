@@ -20,6 +20,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             $slug = trim((string)($_POST['slug'] ?? ''));
             $url  = trim((string)($_POST['url']  ?? ''));
             $label = trim((string)($_POST['label'] ?? ''));
+            $public_title = trim((string)($_POST['public_title'] ?? ''));
+            $public_description = trim((string)($_POST['public_description'] ?? ''));
             if ($slug === '') $slug = generate_slug(6);
             if (!preg_match('~^[A-Za-z0-9_-]{3,32}$~', $slug)) {
                 $ferr = 'slug must be 3-32 chars [A-Za-z0-9_-]';
@@ -27,13 +29,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 $ferr = "slug '$slug' is reserved (collides with a system path)";
             } elseif (!safe_url($url)) {
                 $ferr = 'target URL must be http(s)://...';
+            } elseif (mb_strlen($public_title, 'UTF-8') > 120 || mb_strlen($public_description, 'UTF-8') > 300) {
+                $ferr = 'public title/description must be at most 120/300 characters';
             } else {
                 try {
-                    db()->prepare("INSERT INTO slugs (slug, target_url, label) VALUES (?,?,?)")
-                        ->execute([$slug, $url, $label !== '' ? $label : null]);
-                    $flash = "Created /$slug";
+                    if (slug_has_cycle($slug, $url)) {
+                        $ferr = 'target URL creates a redirect cycle';
+                    } else {
+                        db()->prepare("INSERT INTO slugs (slug, target_url, label, public_title, public_description) VALUES (?,?,?,?,?)")
+                            ->execute([$slug, $url, $label !== '' ? $label : null, $public_title !== '' ? $public_title : null, $public_description !== '' ? $public_description : null]);
+                        $flash = "Created /$slug";
+                    }
                 } catch (\PDOException $e) {
-                    $ferr = 'DB error: ' . (str_contains($e->getMessage(), 'Duplicate') ? 'slug already exists' : 'see logs');
+                    $duplicate = ($e->errorInfo[1] ?? null) === 1062;
+                    if (!$duplicate) log_db_error('slug create failed', $e);
+                    $ferr = 'DB error: ' . ($duplicate ? 'slug already exists' : 'see logs');
                 }
             }
         } elseif ($action === 'setstate' || $action === 'delete') {
@@ -74,8 +84,10 @@ header_html('slugs');
 <form method="post" style="display:flex;gap:8px;flex-wrap:wrap">
   <input type="hidden" name="action" value="create"><?= csrf_field() ?>
   <input name="slug"  placeholder="slug (empty = random)" size="14">
-  <input name="url"   placeholder="https://target.example/..." style="flex:1;min-width:300px" required>
+  <input name="url"   placeholder="https://target.example/..." style="flex:1;min-width:min(300px,100%);max-width:100%" required>
   <input name="label" placeholder="label (optional)" size="20">
+  <label style="max-width:100%">Public title <input name="public_title" placeholder="optional, visible to recipients" maxlength="120" size="30" style="max-width:100%"></label>
+  <label style="max-width:100%">Public description <input name="public_description" placeholder="optional, visible to recipients" maxlength="300" size="40" style="max-width:100%"></label>
   <button>create</button>
 </form></div>
 
