@@ -58,6 +58,12 @@ try {
     $fp = db()->query('SELECT * FROM fingerprints WHERE id=' . $id)->fetch();
     ensure($fp['screen_h'] === null && $fp['memory_gb'] === null && json_decode($fp['raw_json'], true)['cores'] === 8,
         'normalized fingerprint and raw JSON satisfy actual MariaDB columns');
+    $id = attach_fingerprint(2, ['scr'=>[-1, 0, -0.5, 0, -24], 'cores'=>-8, 'touch'=>0, 'tzOff'=>-180]);
+    $fp = db()->query('SELECT * FROM fingerprints WHERE id=' . $id)->fetch();
+    ensure($fp['screen_w'] === null && $fp['avail_w'] === null && $fp['color_depth'] === null && $fp['cpu_cores'] === null
+        && $fp['screen_h'] === 0 && $fp['avail_h'] === 0 && $fp['touch_points'] === 0 && $fp['timezone_offset'] === -180
+        && json_decode($fp['raw_json'], true)['scr'][0] === -1,
+        'MariaDB stores negative measurements as NULL while preserving zero, signed offsets, and raw values');
     echo "INTEGRATION PASS\n";
 } finally {
     if (db()->inTransaction()) db()->rollBack();

@@ -172,11 +172,12 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     // columns. A non-numeric value ("Incorrect integer value") or one past the
     // column range ("Out of range") makes strict-mode MariaDB abort the whole
     // INSERT — fingerprint and Telegram follow-up lost, client gets 500. Coerce
-    // to null when non-numeric, clamp to the signed column range otherwise.
+    // to null when non-numeric or below the field minimum; cap overflow at the
+    // column maximum without turning invalid negative measurements into zero.
     $int = function ($v, int $min, int $max) {
         if (!is_numeric($v) || !is_finite((float)$v)) return null;
         $n = (float)$v;
-        return $n < $min ? $min : ($n > $max ? $max : (int)$n);
+        return $n < $min ? null : ($n > $max ? $max : (int)$n);
     };
     $dec = function ($v, float $max) {
         if (!is_numeric($v) || !is_finite((float)$v) || (float)$v < 0) return null;

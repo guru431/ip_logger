@@ -42,6 +42,11 @@ cat > "$fixture/bin/logger" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$IPLOG_TEST_LOG"
 EOF
+cat > "$fixture/bin/stat" <<'EOF'
+#!/bin/bash
+printf 'stat unavailable\n' >&2
+exit 1
+EOF
 cat > "$fixture/bin/id" <<'EOF'
 #!/bin/bash
 # The fixture never performs privileged operations, including on a root runner.
@@ -81,6 +86,11 @@ fi
 cmp "$IPLOG_TEST_FIXTURES/city.mmdb" "$IPLOG_TEST_GEO/dbip-city.mmdb"
 cmp "$IPLOG_TEST_FIXTURES/asn.mmdb" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
 printf '  ok   staging links cannot overwrite another file\n'
+for kind in city asn; do
+    bytes=$(wc -c < "$IPLOG_TEST_GEO/dbip-${kind}.mmdb")
+    grep -Eq "ok ${kind} +${bytes//[[:space:]]/} bytes$" "$IPLOG_TEST_LOG"
+done
+printf '  ok   updater logs exact byte counts without GNU stat\n'
 
 for IPLOG_TEST_MODE in fail invalid garbage wrongtype; do
     export IPLOG_TEST_MODE
@@ -118,7 +128,17 @@ mkdir -p "${@: -1}"
 EOF
 cat > "$fixture/bin/sudo" <<'EOF'
 #!/bin/bash
-[ "$1 $2 $3" = '-u www-data php' ]
+# Model a minimal Debian host with no sudo, without falling through to the host.
+exit 127
+EOF
+cat > "$fixture/bin/runuser" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+[ "$1 $2 $3 $4" = '-u www-data -- php' ]
+shift 4
+[ "$#" -eq 2 ] && [ "$1" = '-r' ]
+[ "$2" = 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();' ]
+printf 'schema init as www-data\n' >> "$IPLOG_TEST_LOG"
 EOF
 cat > "$fixture/bin/chmod" <<'EOF'
 #!/bin/bash
@@ -132,6 +152,8 @@ script=${script//\/var\/log\//"$fixture/logs/"}
 printf '%s\n' "$script" > "$fixture/setup.sh"
 : > "$IPLOG_TEST_LOG"
 bash "$fixture/setup.sh" > /dev/null
+grep -qx 'schema init as www-data' "$IPLOG_TEST_LOG"
+printf '  ok   setup initializes schema as www-data without sudo\n'
 grep -qx '17 4 2 \* \* www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh' "$fixture/etc/cron.d/ip_logger_mmdb"
 grep -q -- "-h root .*$site/lib/mmdb_update.sh" "$IPLOG_TEST_LOG"
 if grep -E "(www-data.*$site/lib|^[0-9]{3} .*$site)" "$IPLOG_TEST_LOG"; then

@@ -30,7 +30,7 @@ for kind in city asn; do
         # A large file with an ASCII marker is not evidence of a valid MMDB.
         if php "$VALIDATOR" "$tmp" "$kind"; then
             mv -f "$tmp" "$final"
-            logger -t "$LOG_TAG" "ok ${kind} $(stat -c%s "$final") bytes"
+            logger -t "$LOG_TAG" "ok ${kind} $(wc -c < "$final") bytes"
         else
             rm -f "$tmp"
             logger -t "$LOG_TAG" "invalid ${kind} (Reader validation failed) — kept previous"

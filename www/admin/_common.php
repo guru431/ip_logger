@@ -201,7 +201,7 @@ function footer_html(): void {
 }
 
 function flag_emoji(?string $cc): string {
-    if (!$cc || strlen($cc) !== 2) return '';
+    if (!$cc || !preg_match('~^[A-Za-z]{2}$~D', $cc)) return '';
     $cc = strtoupper($cc);
     $a = mb_chr(0x1F1E6 + ord($cc[0]) - 65);
     $b = mb_chr(0x1F1E6 + ord($cc[1]) - 65);

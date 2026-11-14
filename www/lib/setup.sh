@@ -67,7 +67,7 @@ cat > /etc/logrotate.d/ip_logger <<'EOF'
 EOF
 
 # init schema
-sudo -u www-data php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
+runuser -u www-data -- php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
 
 if [ -n "$GENERATED" ]; then
     # Password already saved above (before the hash was applied); never to stdout:

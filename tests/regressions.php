@@ -103,6 +103,37 @@ check('fingerprint accepts legacy scalar lists and missing optional fields', fun
     $row = array_combine(explode(',', $match[1]), $values);
     return $row['fonts'] === 'Arial' && $row['languages'] === 'ru' && $row['headless_signals'] === null;
 });
+check('fingerprint keeps invalid negative measurements NULL and preserves the raw input', function (): bool {
+    $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
+    $fp = ['scr'=>[-1, -0.5, '-1920', -1080, -24], 'cores'=>-8, 'touch'=>-1, 'hl'=>-1];
+    attach_fingerprint(7, $fp);
+    [$sql, $values] = $pdo->writes[0];
+    preg_match('~INSERT INTO fingerprints \(([^)]+)\)~', $sql, $match);
+    $row = array_combine(explode(',', $match[1]), $values);
+    foreach (['screen_w', 'screen_h', 'avail_w', 'avail_h', 'color_depth', 'cpu_cores', 'touch_points', 'headless_score'] as $field) {
+        if ($row[$field] !== null) return false;
+    }
+    return json_decode($row['raw_json'], true) === $fp && $pdo->writes[1][1] === [42, 7];
+});
+check('fingerprint preserves measured zero, signed timezone offsets, and upper column bounds', function (): bool {
+    $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
+    attach_fingerprint(7, ['scr'=>[0, '0', 0, 0, 24], 'cores'=>'1e20', 'touch'=>0, 'hl'=>999, 'tzOff'=>-180]);
+    [$sql, $values] = $pdo->writes[0];
+    preg_match('~INSERT INTO fingerprints \(([^)]+)\)~', $sql, $match);
+    $row = array_combine(explode(',', $match[1]), $values);
+    return $row['screen_w'] === 0 && $row['screen_h'] === 0 && $row['avail_w'] === 0 && $row['avail_h'] === 0
+        && $row['touch_points'] === 0 && $row['color_depth'] === 24 && $row['timezone_offset'] === -180
+        && $row['cpu_cores'] === 2147483647 && $row['headless_score'] === 127;
+});
+$admin_src = (string)file_get_contents(dirname(__DIR__) . '/www/admin/_common.php');
+eval('namespace IpLoggerRegression; ' . substr($admin_src, strpos($admin_src, 'function flag_emoji(')));
+check('flag emoji accepts ASCII country letters and rejects malformed codes', function (): bool {
+    foreach ([null, '', 'R', 'RUS', '01', 'R1', '!?', "R\n", 'é'] as $cc) {
+        if (flag_emoji($cc) !== '') return false;
+    }
+    return flag_emoji('RU') === '🇷🇺' && flag_emoji('ru') === '🇷🇺'
+        && flag_emoji('EU') === '🇪🇺' && flag_emoji('XK') === '🇽🇰';
+});
 check('redact_query masks mixed legacy separators and encoded keys', fn(): bool =>
     \redact_query('msg=user42;token=secret&%61pi_key=secret;lang=ru')
         === 'msg=user42&token=REDACTED&%61pi_key=REDACTED&lang=ru');
