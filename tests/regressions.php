@@ -23,6 +23,7 @@ class RecordingStatement extends \PDOStatement {
         return ['id' => 7, 'age' => 1, 'fingerprint_id' => null];
     }
     public function fetchColumn(int $column = 0): mixed { return null; }
+    public function rowCount(): int { return 1; }
 }
 class RecordingPDO extends \PDO {
     public array $writes = [];
@@ -39,12 +40,44 @@ class RecordingPDO extends \PDO {
     public function inTransaction(): bool { return $this->transaction; }
 }
 function db(): \PDO { return $GLOBALS['regression_pdo']; }
-function admin_auth_or_login(): void {}
-function csrf_verify(): bool { return true; }
+if (($argv[1] ?? '') !== '--login') {
+    function admin_auth_or_login(): void {}
+    function csrf_verify(): bool { return true; }
+}
 function find_slug(string $slug): ?array { throw new \PDOException('private lookup failure'); }
 function slug_has_cycle(string $slug, string $target): bool { return false; }
 $src = (string)file_get_contents(dirname(__DIR__) . '/www/inc/db.php');
 eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function attach_fingerprint(')));
+
+// Run the real login flow and session storage in a child, since it redirects/exits.
+if (($argv[1] ?? '') === '--login') {
+    $GLOBALS['regression_pdo'] = new RecordingPDO();
+    $GLOBALS['CFG'] = ['admin' => ['user' => 'admin', 'pass_hash' => password_hash('fixture-pass', PASSWORD_BCRYPT)]];
+    $_SERVER['REMOTE_ADDR'] = '203.0.113.7';
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    $admin = (string)file_get_contents(dirname(__DIR__) . '/www/admin/_common.php');
+    $admin = str_replace(["require __DIR__ . '/../inc/bootstrap.php';", '<?php', 'declare(strict_types=1);'], '', $admin);
+    eval('namespace IpLoggerRegression; ' . $admin);
+    $before = csrf_token();
+    $sessionBefore = session_id();
+    $mode = $argv[2] ?? 'success';
+    $_POST = ['login' => '1', 'user' => 'admin', 'pass' => $mode === 'bad-password' ? 'wrong' : 'fixture-pass',
+        'csrf' => $mode === 'bad-csrf' ? 'wrong' : $before];
+    register_shutdown_function(function () use ($before, $sessionBefore): void {
+        $after = csrf_token();
+        $_POST['csrf'] = $before;
+        $oldAccepted = csrf_verify();
+        $_POST['csrf'] = $after;
+        ob_clean();
+        $result = ['authenticated' => isset($_SESSION['admin']), 'rotated' => $after !== $before,
+            'sessionRotated' => session_id() !== $sessionBefore, 'oldAccepted' => $oldAccepted,
+            'newAccepted' => csrf_verify()];
+        session_destroy();
+        echo json_encode($result);
+    });
+    admin_auth_or_login();
+    exit;
+}
 
 // Replay the actual endpoint in a child; replace bootstrap and input transport.
 if (in_array($argv[1] ?? '', ['--endpoint', '--slug-error'], true)) {
@@ -76,6 +109,20 @@ function check(string $name, callable $test): void {
 }
 set_error_handler(function (int $level, string $message, string $file, int $line): never {
     throw new \ErrorException($message, 0, $level, $file, $line);
+});
+
+check('login rotates session and CSRF only after valid credentials and CSRF', function (): bool {
+    foreach (['success', 'bad-password', 'bad-csrf'] as $mode) {
+        $cmd = escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 -d session.save_path='
+            . escapeshellarg(sys_get_temp_dir()) . ' ' . escapeshellarg(__FILE__) . ' --login ' . $mode;
+        exec($cmd . ' 2>&1', $out, $rc);
+        $result = json_decode(implode('', $out), true);
+        $out = [];
+        $success = $mode === 'success';
+        if ($rc !== 0 || $result !== ['authenticated' => $success, 'rotated' => $success,
+            'sessionRotated' => $success, 'oldAccepted' => !$success, 'newAccepted' => true]) return false;
+    }
+    return true;
 });
 
 check('fingerprint ignores nested list values and preserves valid fields', function (): bool {

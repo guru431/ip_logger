@@ -88,6 +88,7 @@ function admin_auth_or_login(): void {
         } elseif (password_verify($p, $cfg['pass_hash']) && hash_equals($cfg['user'], $u)) {
             login_fails_reset();
             session_regenerate_id(true);
+            unset($_SESSION['csrf']);
             $_SESSION['admin'] = ['user' => $u, 'ts' => time(), 'seen' => time(), 'ip' => client_ip()];
             $next = (string)($_POST['next'] ?? '/admin/');
             if (!preg_match('~^/[^/\\\\]~', $next)) { $next = '/admin/'; }

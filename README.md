@@ -31,6 +31,9 @@ Tracking pixel and click tracker for self-hosted deployments.
 - **GeoIP:** db-ip.com Lite (`dbip-city.mmdb` + `dbip-asn.mmdb`), обновление 2-го числа каждого месяца
 - **Нотификации:** Telegram (`sendMessage`).
 
+Миграции схемы рассчитаны на MariaDB (включая `ADD COLUMN IF NOT EXISTS`);
+совместимость с MySQL не заявлена.
+
 ## Файловая структура
 
 ```

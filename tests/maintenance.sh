@@ -124,6 +124,7 @@ printf 'db password fixture\n' > "$site/.iplog_db_pass"
 printf 'code fixture\n' > "$site/lib/mmdb_update.sh"
 cat > "$fixture/bin/install" <<'EOF'
 #!/bin/bash
+printf 'install %s\n' "$*" >> "$IPLOG_TEST_LOG"
 mkdir -p "${@: -1}"
 EOF
 cat > "$fixture/bin/sudo" <<'EOF'
@@ -139,12 +140,22 @@ shift 4
 [ "$#" -eq 2 ] && [ "$1" = '-r' ]
 [ "$2" = 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();' ]
 printf 'schema init as www-data\n' >> "$IPLOG_TEST_LOG"
+exit "${IPLOG_TEST_SCHEMA_FAIL:-0}"
+EOF
+cat > "$fixture/bin/php" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+[ "$1" = "$IPLOG_TEST_SITE/lib/set_admin.php" ] && [ "$2" = 'admin' ]
+[ -n "$IPLOG_ADMIN_PASS" ]
+printf 'admin password set\n' >> "$IPLOG_TEST_LOG"
+exit "${IPLOG_TEST_ADMIN_FAIL:-0}"
 EOF
 cat > "$fixture/bin/chmod" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$IPLOG_TEST_LOG"
 EOF
 /usr/bin/chmod +x "$fixture/bin/"*
+export IPLOG_TEST_SITE="$site"
 script=$(< "$project/www/lib/setup.sh")
 script=${script/'ROOT=/var/www/ip_logger'/"ROOT=$site"}
 script=${script//\/etc\//"$fixture/etc/"}
@@ -163,3 +174,46 @@ fi
 grep -q 'db password fixture' "$site/.iplog_db_pass"
 grep -q installed "$site/inc/config.php"
 printf '  ok   setup installs an unprivileged cron and preserves secrets/shared modes\n'
+
+rm "$fixture/etc/cron.d/ip_logger_mmdb" "$fixture/etc/logrotate.d/ip_logger"
+mv "$site/inc/config.php" "$site/inc/config.saved"
+: > "$IPLOG_TEST_LOG"
+if bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1; then
+    printf 'FAIL: setup accepted a missing config\n' >&2
+    exit 1
+fi
+[ ! -s "$IPLOG_TEST_LOG" ]
+[ ! -e "$fixture/etc/cron.d/ip_logger_mmdb" ]
+[ ! -e "$fixture/etc/logrotate.d/ip_logger" ]
+mv "$site/inc/config.saved" "$site/inc/config.php"
+printf '  ok   missing config aborts setup before system changes\n'
+
+for failure in schema admin; do
+    : > "$IPLOG_TEST_LOG"
+    result=0
+    if [ "$failure" = schema ]; then
+        IPLOG_TEST_SCHEMA_FAIL=1 bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1 || result=$?
+    else
+        ADMIN_PASS=fixture-pass IPLOG_TEST_ADMIN_FAIL=1 bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1 || result=$?
+    fi
+    [ "$result" -ne 0 ]
+    [ ! -e "$fixture/etc/cron.d/ip_logger_mmdb" ]
+    [ ! -e "$fixture/etc/logrotate.d/ip_logger" ]
+    printf '  ok   %s failure leaves recurring jobs uninstalled\n' "$failure"
+done
+
+# First install saves the generated password privately before applying its hash.
+printf "<?php return ['admin' => ['pass_hash' => '<bcrypt-hash>']];\n" > "$site/inc/config.php"
+: > "$IPLOG_TEST_LOG"
+bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1
+grep -qx "install -d -o root -g root -m 700 $fixture/etc/ip_logger" "$IPLOG_TEST_LOG"
+[ -s "$fixture/etc/ip_logger/admin_pass" ]
+if grep -qF "$(< "$fixture/etc/ip_logger/admin_pass")" "$fixture/setup-output"; then
+    printf 'FAIL: setup printed the generated password\n' >&2
+    exit 1
+fi
+schema_line=$(grep -n '^schema init as www-data$' "$IPLOG_TEST_LOG" | cut -d: -f1)
+admin_line=$(grep -n '^admin password set$' "$IPLOG_TEST_LOG" | cut -d: -f1)
+cron_line=$(grep -n "^root:root $fixture/etc/cron.d/ip_logger_mmdb$" "$IPLOG_TEST_LOG" | cut -d: -f1)
+[ "$schema_line" -lt "$admin_line" ] && [ "$admin_line" -lt "$cron_line" ]
+printf '  ok   successful setup secures the password directory before installing recurring jobs\n'
