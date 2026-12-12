@@ -8,12 +8,31 @@ admin_auth_or_login();
 $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
 if ($id === false || $id === null) { http_response_code(400); exit; }
 
+$error = '';
+$confirm = ($_GET['confirm'] ?? '') === 'delete';
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    if (($_POST['action'] ?? '') !== 'delete_visit' || !$confirm || !csrf_verify()) {
+        http_response_code(403);
+        exit;
+    }
+    try {
+        $_SESSION['visit_notice'] = delete_visit($id) ? "Deleted visit #$id" : "Visit #$id is already gone";
+        header('Location: /admin/', true, 303);
+        exit;
+    } catch (Throwable $e) {
+        log_db_error('visit deletion failed', $e);
+        http_response_code(500);
+        $error = 'Could not delete the visit. Check the application log and try again.';
+    }
+}
+
 $st = db()->prepare(
     "SELECT v.*, f.canvas_hash, f.webgl_renderer, f.webgl_vendor, f.audio_hash,
             f.timezone, f.timezone_offset, f.screen_w, f.screen_h, f.avail_w, f.avail_h,
             f.color_depth, f.pixel_ratio, f.cpu_cores, f.memory_gb, f.platform, f.languages,
             f.fonts, f.touch_points, f.cookies_enabled, f.do_not_track,
-            f.headless_score, f.headless_signals, f.raw_json AS fp_raw
+            f.headless_score, f.headless_signals, f.raw_json AS fp_raw,
+            (SELECT COUNT(*) FROM fingerprints WHERE visit_id = v.id) AS fingerprint_count
      FROM visits v LEFT JOIN fingerprints f ON f.id = v.fingerprint_id
      WHERE v.id = ?"
 );
@@ -24,16 +43,19 @@ if (!$r) { http_response_code(404); exit; }
 // A fingerprint row can exist with individual probes NULL (unsupported / failed
 // / not reported). Render NULL as "—" so a missing probe is not shown as a real
 // 0 or ✗, which would read as a genuine measurement.
-$dash = static fn($v): string => ($v === null || $v === '') ? '—' : htmlspecialchars((string)$v);
+$dash = static fn($v): string => has_value($v) ? htmlspecialchars((string)$v) : '—';
+$headers = json_decode((string)$r['headers_json'], true);
+if (isset($headers['referer'])) $headers['referer'] = redact_url($headers['referer']);
+$timestamp = htmlspecialchars(site_timestamp($r['ts']));
 
 header_html("visit #$id");
 ?>
 <div class="card"><h3 style="margin-top:0">visit #<?= $id ?></h3>
-<table><tr><th>ts</th><td><?= htmlspecialchars((string)$r['ts']) ?></td></tr>
+<table><tr><th>ts</th><td><?= $timestamp ?></td></tr>
 <tr><th>kind</th><td><span class="kind-<?= $r['kind'] ?>"><?= $r['kind'] ?></span></td></tr>
 <?php if ($r['slug']): ?><tr><th>slug</th><td><code><?= htmlspecialchars($r['slug']) ?></code></td></tr><?php endif ?>
-<tr><th>path</th><td><code><?= htmlspecialchars((string)$r['request_path']) ?></code><?php if ($r['query_string']): ?><span class="dim">?<?= htmlspecialchars($r['query_string']) ?></span><?php endif ?></td></tr>
-<?php if ($r['target_url']): ?><tr><th>target</th><td><?php if (safe_url((string)$r['target_url'])): ?><a href="<?= htmlspecialchars($r['target_url']) ?>" target="_blank" rel="noreferrer noopener"><?= htmlspecialchars($r['target_url']) ?></a><?php else: ?><?= htmlspecialchars((string)$r['target_url']) ?><?php endif ?></td></tr><?php endif ?>
+<tr><th>path</th><td><code><?= htmlspecialchars((string)$r['request_path']) ?></code><?php if (has_value($r['query_string'])): ?><span class="dim">?<?= htmlspecialchars($r['query_string']) ?></span><?php endif ?></td></tr>
+<?php if ($r['target_url']): ?><tr><th>target (redacted)</th><td><?= htmlspecialchars(redact_url($r['target_url'])) ?></td></tr><?php endif ?>
 <tr><th>ip</th><td><code><?= htmlspecialchars((string)$r['ip_str']) ?></code><?= $r['is_proxy'] ? ' <span class="warn">⚠ proxy headers</span>' : '' ?></td></tr>
 <?php if ($r['forwarded_for']): ?><tr><th>x-forwarded-for</th><td><code><?= htmlspecialchars((string)$r['forwarded_for']) ?></code></td></tr><?php endif ?>
 <tr><th>geo</th><td><?= flag_emoji($r['country_code']) ?> <?= htmlspecialchars((string)$r['country_name']) ?>,
@@ -43,7 +65,7 @@ header_html("visit #$id");
 <tr><th>UA</th><td><?= htmlspecialchars((string)$r['user_agent']) ?></td></tr>
 <tr><th>parsed</th><td><?= htmlspecialchars(($r['browser'] ?? '') . ' ' . ($r['browser_v'] ?? '')) ?> · <?= htmlspecialchars((string)$r['os']) ?> · <?= htmlspecialchars((string)$r['device']) ?></td></tr>
 <tr><th>accept-lang</th><td><?= htmlspecialchars((string)$r['accept_lang']) ?></td></tr>
-<?php if ($r['referer']): ?><tr><th>referer</th><td><?= htmlspecialchars((string)$r['referer']) ?></td></tr><?php endif ?>
+<?php if ($r['referer']): ?><tr><th>referer</th><td><?= htmlspecialchars(redact_url($r['referer'])) ?></td></tr><?php endif ?>
 </table></div>
 
 <?php if ($r['fingerprint_id']): ?>
@@ -69,7 +91,21 @@ header_html("visit #$id");
 </div>
 <?php endif ?>
 
-<details><summary>request headers</summary><pre><?= htmlspecialchars((string)$r['headers_json']) ?></pre></details>
+<details><summary>request headers</summary><pre><?= $headers === null ? '' : htmlspecialchars(json_encode($headers, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) ?></pre></details>
 
-<p><a href="javascript:history.back()">← back</a></p>
+<?php if ($confirm): ?>
+<div class="card">
+  <h3>Delete visit #<?= $id ?>?</h3>
+  <p><?= $timestamp ?> · <?= (int)$r['fingerprint_count'] ?> related fingerprint records</p>
+  <p>Telegram messages already delivered will remain.</p>
+  <?php if ($error !== ''): ?><p class="warn" role="alert"><?= htmlspecialchars($error) ?></p><?php endif ?>
+  <form method="post" action="/admin/visit.php?id=<?= $id ?>&amp;confirm=delete">
+    <?= csrf_field() ?><input type="hidden" name="action" value="delete_visit">
+    <button class="btn-danger">Delete visit and fingerprint records</button>
+    <a href="/admin/visit.php?id=<?= $id ?>">Cancel</a>
+  </form>
+</div>
+<?php else: ?>
+<p><a href="/admin/">← visits</a> · <a href="/admin/visit.php?id=<?= $id ?>&amp;confirm=delete">Delete this visit…</a></p>
+<?php endif ?>
 <?php footer_html();

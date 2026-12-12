@@ -15,6 +15,32 @@ function check(string $name, bool $ok, string $detail = ''): void {
     if (!$ok) $fail++;
 }
 
+function run(array $command): array {
+    $process = @proc_open($command, [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+    if (!is_resource($process)) return [1, 'Could not start ' . $command[0]];
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    return [proc_close($process), trim($output)];
+}
+
+$bash = PHP_OS_FAMILY === 'Windows' ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash';
+[$nodeStatus] = run(['node', '--version']);
+$missing = [];
+if ($nodeStatus !== 0) $missing[] = 'Node.js in PATH';
+if (!is_file($bash)) $missing[] = $bash;
+else {
+    [, $unavailable] = run([$bash, '-c', 'for tool in timeout openssl; do command -v "$tool" >/dev/null || printf "%s\n" "$tool"; done']);
+    if ($unavailable !== '') $missing[] = 'Bash tools ' . str_replace("\n", ', ', $unavailable);
+}
+if (!is_file($www . '/vendor/autoload.php')) $missing[] = 'Composer dependencies (composer install --working-dir=www)';
+foreach (['curl', 'mbstring', 'pdo_mysql', 'session', 'tokenizer'] as $extension) {
+    if (!extension_loaded($extension)) $missing[] = 'PHP ' . $extension . ' extension';
+}
+if ($missing) {
+    fwrite(STDERR, 'Missing smoke dependencies: ' . implode(', ', $missing) . "\n");
+    exit(1);
+}
+
 // 1) php -l every tracked PHP file (would catch a syntax regression on deploy).
 echo "[1] php -l\n";
 $phpFiles = [];
@@ -27,9 +53,8 @@ foreach ($it as $f) {
 }
 sort($phpFiles);
 foreach ($phpFiles as $f) {
-    exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($f) . ' 2>&1', $o, $rc);
-    check(substr($f, strlen($root) + 1), $rc === 0, $rc === 0 ? '' : implode(' ', $o));
-    $o = [];
+    [$rc, $out] = run([PHP_BINARY, '-l', $f]);
+    check(substr($f, strlen($root) + 1), $rc === 0, $rc === 0 ? '' : $out);
 }
 
 // 2) Pure-function contracts (util.php).
@@ -75,35 +100,12 @@ $msg = format_fingerprint_followup(1, ['cpu_cores' => null, 'memory_gb' => null]
     ['sec-ch-ua-arch' => '"x86"', 'sec-ch-ua-bitness' => '"64"']);
 check('fp follow-up arch joins bitness with "/" like the visit message', str_contains($msg, 'arch=x86/64'), $msg);
 
-// 3) Generated click JS must be syntactically valid (regression guard for the
-//    unclosed-IIFE bug). Needs node; skipped with a warning if absent.
-echo "[3] click JS syntax\n";
-$src = (string)file_get_contents($www . '/index.php');
-if (preg_match('~<script>(.*?)</script>~s', $src, $m)) {
-    $js = str_replace(['<?= $vid ?>', '<?= $target_js ?>'], ['123', '"https://e.example/x"'], $m[1]);
-    $tmp = sys_get_temp_dir() . '/iplog_click_' . getmypid() . '.js';
-    file_put_contents($tmp, $js);
-    exec('node --check ' . escapeshellarg($tmp) . ' 2>&1', $o, $rc);
-    @unlink($tmp);
-    if (stripos(implode(' ', $o), 'not found') !== false || $rc === 127) {
-        echo "  skip  node not found — run `node --check` on the generated <script> manually\n";
-    } else {
-        check('node --check generated click <script>', $rc === 0, implode(' ', $o));
-    }
-} else {
-    check('extract <script> from index.php', false, 'no <script> block found');
-}
-
-echo "[4] input and maintenance regressions\n";
-exec(escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 '
-    . escapeshellarg(__DIR__ . '/regressions.php') . ' 2>&1', $out, $rc);
-check('input regressions', $rc === 0, implode("\n", $out));
-$out = [];
-$bash = PHP_OS_FAMILY === 'Windows' ? 'C:/Program Files/Git/bin/bash.exe' : '/bin/bash';
+echo "[3] input and maintenance regressions\n";
+[$rc, $out] = run([PHP_BINARY, '-d', 'max_execution_time=30', __DIR__ . '/regressions.php']);
+check('input regressions (including generated click JavaScript)', $rc === 0, $out);
 $maintenance = str_replace('\\', '/', __DIR__ . '/maintenance.sh');
-exec(escapeshellarg($bash) . ' -c ' . escapeshellarg('timeout 30 /bin/bash ' . $maintenance)
-    . ' 2>&1', $out, $rc);
-check('maintenance regressions (30 s timeout)', $rc === 0, implode("\n", $out));
+[$rc, $out] = run([$bash, $maintenance]);
+check('maintenance regressions (30 s per scenario)', $rc === 0, $out);
 
 echo $fail === 0 ? "\nALL PASS\n" : "\n$fail FAILURE(S)\n";
 exit($fail === 0 ? 0 : 1);

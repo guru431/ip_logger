@@ -18,8 +18,8 @@ RewriteRule ^(admin/.*|fp\.php|robots\.txt)$ - [L]
 # .ico explicitly excluded: browsers auto-fetch /favicon.ico, that would double-fire on direct URL opens
 RewriteRule ^[^/]+\.(gif|png|jpe?g|webp)$ index.php [L,QSA]
 
-# bare slugs (3-32 alnum/_-) → index.php
+# Slugs (3-32 alnum/_-), with an optional trailing slash.
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule ^[A-Za-z0-9_-]{3,32}$ index.php [L,QSA]
+RewriteRule ^[A-Za-z0-9_-]{3,32}/?$ index.php [L,QSA]
 </IfModule>

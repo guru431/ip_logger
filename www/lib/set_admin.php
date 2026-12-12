@@ -1,82 +1,146 @@
 <?php
-// Usage: IPLOG_ADMIN_PASS=secret php set_admin.php <user>
-//   (or omit the env var and the password is read interactively from STDIN)
-// The password is NEVER taken as a CLI argument, which would leak it via
-// `ps aux` and shell history. Updates /var/www/ip_logger/inc/config.php in-place.
-$cfgFile = '/var/www/ip_logger/inc/config.php';
-$user = $argv[1] ?? null;
-if (!$user) { fwrite(STDERR, "usage: IPLOG_ADMIN_PASS=... php set_admin.php <user>\n"); exit(1); }
-$pass = getenv('IPLOG_ADMIN_PASS');
-if ($pass === false || $pass === '') {
-    fwrite(STDERR, "password: ");
-    $pass = rtrim((string)fgets(STDIN), "\r\n");
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
+
+function use_web_user(): bool {
+    if (PHP_OS_FAMILY !== 'Linux') return false;
+    if (!function_exists('posix_geteuid')) throw new RuntimeException('PHP POSIX is required on Linux');
+    return posix_geteuid() === 0;
 }
-if ($pass === '') { fwrite(STDERR, "empty password\n"); exit(1); }
 
-$hash = password_hash($pass, PASSWORD_BCRYPT);
-$src = file_get_contents($cfgFile);
-if ($src === false) { fwrite(STDERR, "cannot read $cfgFile\n"); exit(1); }
+function admin_config(string $file): array {
+    if (use_web_user()) {
+        // config.php is readable and can be writable by the web account.
+        // Evaluate PHP configuration with the same privileges as the site.
+        $reader = <<<'PHP'
+        $cfg = require $argv[1];
+        echo json_encode($cfg['admin'] ?? null, JSON_THROW_ON_ERROR);
+        PHP;
+        $env = getenv();
+        unset($env['ADMIN_PASS'], $env['IPLOG_ADMIN_PASS']);
+        $child = proc_open(['timeout', '--kill-after=2s', '10s', 'runuser', '-u', 'www-data', '--', PHP_BINARY,
+            '-d', 'display_errors=0', '-d', 'log_errors=0', '-r', $reader, $file],
+            [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, null, $env);
+        if (!is_resource($child)) throw new RuntimeException('Cannot read config.php as www-data');
+        $result = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        if (proc_close($child) !== 0) throw new RuntimeException('Cannot read config.php as www-data');
+        $admin = json_decode($result, true);
+    } else {
+        $cfg = (static fn(string $path) => require $path)($file);
+        $admin = is_array($cfg) ? ($cfg['admin'] ?? null) : null;
+    }
+    if (!is_string($admin['user'] ?? null) || $admin['user'] === ''
+        || !is_string($admin['pass_hash'] ?? null) || $admin['pass_hash'] === '') {
+        throw new RuntimeException('Expected an admin user and pass_hash in config.php');
+    }
+    return $admin;
+}
 
-$cnt1 = $cnt2 = 0;
-// The value pattern (?:[^'\\]|\\.)* matches an escaped apostrophe (\') inside a
-// single-quoted PHP literal, so re-running with a value that contains a quote
-// (e.g. a prior user O\'Brien) does not stop at the escaped quote and corrupt
-// the file. [^']* alone would leave a stray fragment and produce invalid PHP.
-$out = preg_replace_callback(
-    "/'pass_hash'\s*=>\s*'(?:[^'\\\\]|\\\\.)*'/m",
-    function () use ($hash) { return "'pass_hash' => '" . $hash . "'"; },
-    $src, 1, $cnt1
-);
-// Only replace the FIRST 'user' => '...' inside the 'admin' block.
-// Find 'admin' => [ ... ] and patch within.
-$out = preg_replace_callback(
-    "/('admin'\s*=>\s*\[)([^\]]*)/s",
-    function ($m) use ($user, &$cnt2) {
-        $body = $m[2];
-        // Escape for a single-quoted PHP string literal, then insert via a
-        // callback so the value is taken literally (a plain preg_replace would
-        // treat $1/\1 in the value as backreferences).
-        $uq = str_replace(['\\', "'"], ['\\\\', "\\'"], $user);
-        $body = preg_replace_callback(
-            "/'user'\s*=>\s*'(?:[^'\\\\]|\\\\.)*'/",
-            function () use ($uq) { return "'user' => '" . $uq . "'"; },
-            $body, 1, $local
-        );
-        $cnt2 += $local;
-        return $m[1] . $body;
-    },
-    $out, 1
-);
+// Find static keys directly inside a short array, keeping original token offsets.
+function array_value_token(array $tokens, int $open, string $key): int {
+    $matches = [];
+    $depth = 1;
+    for ($i = $open + 1; isset($tokens[$i]) && $depth > 0; $i++) {
+        $token = $tokens[$i];
+        if ($depth === 1 && $token->is(T_CONSTANT_ENCAPSED_STRING)
+            && in_array($token->text, ["'$key'", '"' . $key . '"'], true)
+            && $tokens[$i - 1]->is(['[', ',']) && $tokens[$i + 1]->is(T_DOUBLE_ARROW)) {
+            $matches[] = $i + 2;
+        }
+        if ($token->is(['[', '(', '{', T_ATTRIBUTE, T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) $depth++;
+        if ($token->is([']', ')', '}'])) $depth--;
+    }
+    if (count($matches) !== 1) throw new RuntimeException("Expected one literal '$key' key in config.php");
+    return $matches[0];
+}
 
-if ($cnt1 !== 1) { fwrite(STDERR, "ERROR: pass_hash not replaced (matches=$cnt1)\n"); exit(2); }
-if ($cnt2 !== 1) { fwrite(STDERR, "ERROR: admin user not replaced (matches=$cnt2)\n"); exit(3); }
+function rewrite_admin_config(string $source, string $user, string $hash): string {
+    $tokens = array_values(array_filter(PhpToken::tokenize($source, TOKEN_PARSE),
+        static fn(PhpToken $t): bool => !$t->isIgnorable()));
+    $root = null;
+    foreach ($tokens as $i => $token) {
+        if (!$token->is(T_RETURN) || !($tokens[$i + 1] ?? null)?->is('[')) continue;
+        if ($root !== null) throw new RuntimeException('Multiple returned arrays in config.php');
+        $root = $i + 1;
+    }
+    if ($root === null) throw new RuntimeException('Expected a returned config array');
+    $admin = array_value_token($tokens, $root, 'admin');
+    if (!$tokens[$admin]->is('[')) throw new RuntimeException('Expected a literal admin array');
+    $edits = [];
+    foreach (['user' => $user, 'pass_hash' => $hash] as $key => $value) {
+        $i = array_value_token($tokens, $admin, $key);
+        $token = $tokens[$i];
+        if (!$token->is(T_CONSTANT_ENCAPSED_STRING) || !$tokens[$i + 1]->is([',', ']'])) {
+            throw new RuntimeException("Expected a literal '$key' value in config.php");
+        }
+        $edits[$token->pos] = [strlen($token->text), var_export($value, true)];
+    }
+    krsort($edits);
+    foreach ($edits as $offset => [$length, $replacement]) {
+        $source = substr_replace($source, $replacement, $offset, $length);
+    }
+    return $source;
+}
 
-// Write a temp file next to config.php and rename it over: an interrupted
-// write must not leave the site with a truncated config. The new file keeps
-// the old owner and mode (www-data, 600) — this script usually runs as root.
-umask(077);
-$tmp = $cfgFile . '.tmp';
-if (file_put_contents($tmp, $out) === false) {
-    @unlink($tmp);
-    fwrite(STDERR, "cannot write $tmp\n");
+function set_admin_password(string $file, string $user, string $pass): void {
+    $source = file_get_contents($file);
+    if ($source === false) throw new RuntimeException('Cannot read config.php');
+    $hash = password_hash($pass, PASSWORD_BCRYPT);
+    $updated = rewrite_admin_config($source, $user, $hash);
+
+    umask(077);
+    $tmp = dirname($file) . '/.admin-' . bin2hex(random_bytes(12));
+    $staged = fopen($tmp, 'xb');
+    if ($staged === false) throw new RuntimeException('Cannot stage config.php');
+    try {
+        $written = fwrite($staged, $updated);
+        if (!fclose($staged) || $written !== strlen($updated)) {
+            throw new RuntimeException('Cannot write staged config.php');
+        }
+        if (use_web_user() && (!chgrp($tmp, 'www-data') || !chmod($tmp, 0640))) {
+            throw new RuntimeException('Cannot make the staged config readable by www-data');
+        }
+        $admin = admin_config($tmp);
+        if ($admin['user'] !== $user || $admin['pass_hash'] !== $hash || !password_verify($pass, $admin['pass_hash'])) {
+            throw new RuntimeException('Staged admin credentials failed verification');
+        }
+        $original = stat($file);
+        $stage = stat($tmp);
+        if ($original === false || $stage === false
+            || ($original['uid'] !== $stage['uid'] && !chown($tmp, $original['uid']))
+            || ($original['gid'] !== $stage['gid'] && !chgrp($tmp, $original['gid']))
+            || !chmod($tmp, $original['mode'] & 0777) || !rename($tmp, $file)) {
+            throw new RuntimeException('Cannot publish config.php');
+        }
+    } finally {
+        if (is_resource($staged)) fclose($staged);
+        if (is_file($tmp)) unlink($tmp);
+    }
+}
+
+// IPLOG_ADMIN_PASS=... php set_admin.php [user]. With no argument the login stays the same.
+$cfgFile = dirname(__DIR__) . '/inc/config.php';
+try {
+    $admin = admin_config($cfgFile);
+    if (($argv[1] ?? '') === '--status') {
+        echo $admin['pass_hash'] === '<bcrypt-hash>' ? "placeholder\n" : "configured\n";
+        exit;
+    }
+    $user = ($argv[1] ?? '') === '--' ? ($argv[2] ?? '') : ($argv[1] ?? $admin['user']);
+    $pass = getenv('IPLOG_ADMIN_PASS');
+    if ($pass === false || $pass === '') {
+        fwrite(STDERR, 'Admin password: ');
+        $pass = rtrim((string)fgets(STDIN), "\r\n");
+    }
+    if ($user === '' || $pass === '') throw new RuntimeException('Empty user or password');
+    set_admin_password($cfgFile, $user, $pass);
+    echo "Admin password updated\n";
+} catch (RuntimeException $e) {
+    fwrite(STDERR, 'Admin configuration failed: ' . $e->getMessage() . "\n");
+    exit(1);
+} catch (Throwable $e) {
+    fwrite(STDERR, "Admin configuration failed while reading or updating config.php\n");
     exit(1);
 }
-
-// Never publish a config that does not parse: validate the temp file with the
-// PHP linter before the atomic rename, so a bad rewrite can't break bootstrap.
-exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($tmp) . ' 2>&1', $lintOut, $lintRc);
-if ($lintRc !== 0) {
-    @unlink($tmp);
-    fwrite(STDERR, "ERROR: generated config failed php -l:\n" . implode("\n", $lintOut) . "\n");
-    exit(4);
-}
-
-if (!chown($tmp, fileowner($cfgFile)) || !chgrp($tmp, filegroup($cfgFile))
-    || !chmod($tmp, fileperms($cfgFile) & 0777)
-    || !rename($tmp, $cfgFile)) {
-    @unlink($tmp);
-    fwrite(STDERR, "cannot write $cfgFile\n");
-    exit(1);
-}
-
-echo "OK: admin=$user pass set, hash=" . substr($hash, 0, 18) . "...\n";

@@ -19,8 +19,8 @@ function csrf_field(): string {
 }
 
 function csrf_verify(): bool {
-    $t = (string)($_POST['csrf'] ?? '');
-    return $t !== '' && !empty($_SESSION['csrf']) && hash_equals((string)$_SESSION['csrf'], $t);
+    $t = $_POST['csrf'] ?? '';
+    return is_string($t) && $t !== '' && !empty($_SESSION['csrf']) && hash_equals((string)$_SESSION['csrf'], $t);
 }
 
 // Brute-force guard: after LOGIN_MAX_FAILS failed logins from one IP, further

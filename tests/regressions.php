@@ -11,6 +11,10 @@ require_once dirname(__DIR__) . '/www/inc/notify.php';
 class RecordingStatement extends \PDOStatement {
     public function __construct(private RecordingPDO $pdo, private string $sql) {}
     public function execute(?array $params = null): bool {
+        if (($this->pdo->mode === 'read' && str_contains($this->sql, 'FOR UPDATE'))
+            || ($this->pdo->mode === 'followup' && str_contains($this->sql, 'SELECT * FROM fingerprints'))) {
+            throw new \PDOException('private payload must not enter logs');
+        }
         if ($this->pdo->failWrite && str_starts_with($this->sql, 'INSERT')) {
             $error = new \PDOException('private payload must not enter logs');
             $error->errorInfo = ['HY000', 1234, 'private payload'];
@@ -20,21 +24,28 @@ class RecordingStatement extends \PDOStatement {
         return true;
     }
     public function fetch(int $mode = \PDO::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT, int $cursorOffset = 0): mixed {
+        if ($this->pdo->mode === 'missing') return false;
+        if (str_contains($this->sql, 'SELECT * FROM fingerprints')) return ['cpu_cores' => 8];
         return ['id' => 7, 'age' => 1, 'fingerprint_id' => null];
     }
-    public function fetchColumn(int $column = 0): mixed { return null; }
+    public function fetchColumn(int $column = 0): mixed { return str_contains($this->sql, 'GET_LOCK') ? 1 : null; }
     public function rowCount(): int { return 1; }
 }
 class RecordingPDO extends \PDO {
     public array $writes = [];
     public bool $failWrite = false;
+    public string $mode = '';
     private bool $transaction = false;
     public function __construct() {}
     public function prepare(string $query, array $options = []): \PDOStatement|false {
         return new RecordingStatement($this, $query);
     }
     public function lastInsertId(?string $name = null): string|false { return '42'; }
-    public function beginTransaction(): bool { $this->transaction = true; return true; }
+    public function beginTransaction(): bool {
+        if ($this->mode === 'begin') throw new \PDOException('private payload must not enter logs');
+        $this->transaction = true;
+        return true;
+    }
     public function commit(): bool { $this->transaction = false; return true; }
     public function rollBack(): bool { $this->transaction = false; return true; }
     public function inTransaction(): bool { return $this->transaction; }
@@ -46,8 +57,11 @@ if (($argv[1] ?? '') !== '--login') {
 }
 function find_slug(string $slug): ?array { throw new \PDOException('private lookup failure'); }
 function slug_has_cycle(string $slug, string $target): bool { return false; }
+function tg_send(string $message): bool { throw new \RuntimeException('private payload must not enter logs'); }
 $src = (string)file_get_contents(dirname(__DIR__) . '/www/inc/db.php');
 eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function attach_fingerprint(')));
+eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function create_slug('),
+    strpos($src, 'function change_slug(') - strpos($src, 'function create_slug(')));
 
 // Run the real login flow and session storage in a child, since it redirects/exits.
 if (($argv[1] ?? '') === '--login') {
@@ -82,8 +96,13 @@ if (($argv[1] ?? '') === '--login') {
 // Replay the actual endpoint in a child; replace bootstrap and input transport.
 if (in_array($argv[1] ?? '', ['--endpoint', '--slug-error'], true)) {
     $GLOBALS['regression_pdo'] = new RecordingPDO();
-    $GLOBALS['regression_pdo']->failWrite = true;
-    register_shutdown_function(function (): void { echo '\nSTATUS=' . http_response_code(); });
+    $GLOBALS['regression_pdo']->mode = $argv[2] ?? 'write';
+    $GLOBALS['regression_pdo']->failWrite = $GLOBALS['regression_pdo']->mode === 'write';
+    $GLOBALS['CFG']['db']['name'] = 'iplog_fixture';
+    register_shutdown_function(function (): void {
+        echo '\nSTATUS=' . (http_response_code() ?: 200);
+        if ($GLOBALS['regression_pdo']->mode === 'missing') echo ' WRITES=' . count($GLOBALS['regression_pdo']->writes);
+    });
     $slug_error = $argv[1] === '--slug-error';
     $endpoint = (string)file_get_contents(dirname(__DIR__) . ($slug_error ? '/www/admin/slugs.php' : '/www/fp.php'));
     $endpoint = str_replace("require __DIR__ . '/inc/bootstrap.php';", '', $endpoint);
@@ -183,7 +202,7 @@ check('flag emoji accepts ASCII country letters and rejects malformed codes', fu
 });
 check('redact_query masks mixed legacy separators and encoded keys', fn(): bool =>
     \redact_query('msg=user42;token=secret&%61pi_key=secret;lang=ru')
-        === 'msg=user42&token=REDACTED&%61pi_key=REDACTED&lang=ru');
+        === 'msg=user42;token=REDACTED&%61pi_key=REDACTED;lang=ru');
 check('redact_query preserves encoded punctuation in marker values', fn(): bool =>
     \redact_query('msg=a%3Bb%26c&key=secret') === 'msg=a%3Bb%26c&key=REDACTED');
 check('compound query keys and both Referer copies redact secrets', function (): bool {
@@ -195,16 +214,26 @@ check('compound query keys and both Referer copies redact secrets', function ():
         && !str_contains($headers['referer'], 'SENTINEL')
         && str_contains($headers['referer'], 'msg=ok#part');
 });
+check('analytics URL copies remove userinfo and route fragments, preserving simple anchors', function (): bool {
+    $url = 'https://user:SECRET@example.test/path?msg=a;token=SECRET#/doc?token=SECRET';
+    $_SERVER['HTTP_REFERER'] = $url;
+    $headers = \all_request_headers();
+    unset($_SERVER['HTTP_REFERER']);
+    $clean = 'https://example.test/path?msg=a;token=REDACTED';
+    return \redact_url($url) === $clean && $headers['referer'] === $clean
+        && \redact_url('https://example.test/path#part') === 'https://example.test/path#part';
+});
 check('redirect graph rejects case/encoded self-links and indirect cycles, permits finite chains', function (): bool {
     $base = 'https://links.example.com';
-    $rows = [['slug'=>'Middle', 'target_url'=>$base.'/Loop']];
-    return \slug_target_cycles('loop', $base.'/LOOP/?x=1#top', $base, [])
-        && \slug_target_cycles('loop', 'http://links.example.com:80/%6coop', $base, [])
-        && \slug_target_cycles('loop', $base.'/other/%2e%2e/loop', $base, [])
-        && \slug_target_cycles('loop', $base.'/middle', $base, $rows)
-        && !\slug_target_cycles('loop', $base.'/end', $base, [['slug'=>'end', 'target_url'=>'https://example.com']])
-        && !\slug_target_cycles('loop', 'https://links.example.com:444/loop', $base, [])
-        && !\slug_target_cycles('loop', 'https://other.example/loop', $base, []);
+    $targets = ['middle' => $base . '/Loop', 'end' => 'https://example.com'];
+    $lookup = static fn(string $slug): ?string => $targets[$slug] ?? null;
+    return \target_has_cycle('loop', $base.'/LOOP/?x=1#top', $base, $lookup)
+        && \target_has_cycle('loop', 'http://links.example.com:80/%6coop', $base, $lookup)
+        && \target_has_cycle('loop', $base.'/other/%2e%2e/loop', $base, $lookup)
+        && \target_has_cycle('loop', $base.'/middle', $base, $lookup)
+        && !\target_has_cycle('loop', $base.'/end', $base, $lookup)
+        && !\target_has_cycle('loop', 'https://links.example.com:444/loop', $base, $lookup)
+        && !\target_has_cycle('loop', 'https://other.example/loop', $base, $lookup);
 });
 check('fingerprint rejects non-finite JSON before a write; numeric strings normalize safely', function (): bool {
     $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
@@ -235,11 +264,20 @@ check('endpoint rejects exponent overflow with 400 and logs write errors without
         if (!($rc === 0 && str_contains(implode('', $out), 'STATUS=500')
             && str_contains($logged, 'fingerprint write failed') && str_contains($logged, '1234')
             && !str_contains($logged, 'private payload'))) return false;
+        foreach (['begin'=>500, 'read'=>500, 'missing'=>404, 'followup'=>200, 'send'=>200] as $mode=>$status) {
+            $out = [];
+            exec($cmd . ' ' . $mode . ' 2>&1', $out, $rc);
+            $body = implode('', $out);
+            if ($rc !== 0 || !str_contains($body, 'STATUS=' . $status)) return false;
+            if ($status === 200 && !str_contains($body, '{"ok":true,"fp_id":42}')) return false;
+            if ($mode === 'missing' && !str_contains($body, 'WRITES=1')) return false;
+        }
         $out = [];
         exec(str_replace('--endpoint', '--slug-error', $cmd) . ' 2>&1', $out, $rc);
         $logged = (string)file_get_contents($log);
         return $rc === 0 && str_contains(implode('', $out), 'STATUS=303')
-            && str_contains($logged, 'slug create failed') && !str_contains($logged, 'private payload');
+            && str_contains($logged, 'slug create failed') && str_contains($logged, 'fingerprint follow-up failed')
+            && !str_contains($logged, 'private payload');
     } finally {
         putenv('IPLOG_TEST_BODY');
         unlink($log);
@@ -250,6 +288,30 @@ check('legacy browser with NULL version formats without a PHP warning', function
         'asn_org', 'asn', 'is_proxy', 'browser_v', 'os', 'device', 'accept_lang'], null)
         + ['kind' => 'pixel', 'browser' => 'Chrome', 'ip_str' => '203.0.113.7'];
     return str_contains(\format_visit_message($visit), '🌐 Chrome');
+});
+check('notifications show zero markers, separate privacy flags and event-specific fetch context', function (): bool {
+    $visit = array_fill_keys(['slug', 'country_code', 'city', 'region', 'country_name', 'asn_org', 'asn', 'is_proxy',
+        'browser', 'browser_v', 'os', 'device', 'accept_lang'], null) + ['ip_str' => '203.0.113.7'];
+    $navigate = ['sec-fetch-dest'=>'document', 'sec-fetch-mode'=>'navigate', 'sec-gpc'=>'1'];
+    $image = ['sec-fetch-dest'=>'image', 'sec-fetch-mode'=>'no-cors', 'dnt'=>'1'];
+    $pixel = ['kind'=>'pixel', 'request_path'=>'/i.gif', 'query_string'=>'0', 'headers_json'=>json_encode($navigate)] + $visit;
+    $msg = \format_visit_message($pixel);
+    if (!str_contains($msg, '/i.gif?0') || !str_contains($msg, 'document · navigate')
+        || !str_contains($msg, 'GPC') || str_contains($msg, 'DNT')) return false;
+    $target = 'https://user:SECRET@target.example/path#route=SECRET';
+    $msg = \format_visit_message(['kind'=>'click', 'slug'=>'promo', 'target_url'=>$target,
+        'headers_json'=>json_encode($image)] + $visit, ['label'=>'0']);
+    if (!str_contains($msg, '(0)') || !str_contains($msg, 'image · no-cors') || !str_contains($msg, 'DNT')
+        || str_contains($msg, 'GPC') || str_contains($msg, 'SECRET')) return false;
+    $msg = \format_visit_message(['headers_json'=>json_encode($image), 'query_string'=>''] + $pixel);
+    $click = \format_visit_message(['kind'=>'click', 'slug'=>'promo', 'headers_json'=>json_encode($navigate)] + $visit);
+    return !str_contains($msg, '/i.gif?') && !str_contains($msg, 'image · no-cors')
+        && !str_contains($click, 'document · navigate');
+});
+check('fingerprint message keeps partial measurements and measured zero', function (): bool {
+    $msg = \format_fingerprint_followup(7, ['screen_w'=>0, 'pixel_ratio'=>0, 'cpu_cores'=>0, 'touch_points'=>0]);
+    return str_contains($msg, '0×—@0') && str_contains($msg, 'cores=0') && str_contains($msg, 'touch=0')
+        && !str_contains($msg, 'mem=') && \format_fingerprint_followup(7, []) === '';
 });
 
 $src = (string)file_get_contents(dirname(__DIR__) . '/www/index.php');
@@ -295,12 +357,17 @@ check('generated click JS keeps partial results through audio and hash timeout',
     serve_click_html(7, 'https://target.example/?token=TARGET_SECRET');
     $html = ob_get_clean();
     $tmp = tempnam(sys_get_temp_dir(), 'iplog_click_');
+    $noVisit = tempnam(sys_get_temp_dir(), 'iplog_click_');
     try {
         file_put_contents($tmp, $html);
-        exec('node ' . escapeshellarg(__DIR__ . '/click.js') . ' ' . escapeshellarg($tmp) . ' 2>&1', $out, $rc);
+        ob_start();
+        serve_click_html(0, 'https://target.example/?token=TARGET_SECRET', 'Public title');
+        file_put_contents($noVisit, ob_get_clean());
+        exec('node ' . escapeshellarg(__DIR__ . '/click.js') . ' ' . escapeshellarg($tmp) . ' '
+            . escapeshellarg($noVisit) . ' ' . escapeshellarg(dirname(__DIR__) . '/www/admin/slugs.php') . ' 2>&1', $out, $rc);
         if ($rc !== 0) throw new \RuntimeException(implode("\n", $out));
         return true;
-    } finally { unlink($tmp); }
+    } finally { unlink($tmp); unlink($noVisit); }
 });
 check('each screen measurement keeps NULL distinct from a measured zero', function (): bool {
     $src = (string)file_get_contents(dirname(__DIR__) . '/www/admin/visit.php');

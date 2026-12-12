@@ -6,14 +6,21 @@
 set -euo pipefail
 
 ROOT=/var/www/ip_logger
-ADMIN_USER=${ADMIN_USER:-admin}
+ETC=/etc
+LOG_DIR=/var/log/ip_logger
 ADMIN_PASS=${ADMIN_PASS:-}
+admin_args=()
+if [ -n "${ADMIN_USER:-}" ]; then admin_args+=(-- "$ADMIN_USER"); fi
 GENERATED=
 
 if [ ! -r "$ROOT/inc/config.php" ]; then
     printf 'Missing or unreadable config: %s/inc/config.php\n' "$ROOT" >&2
     exit 1
 fi
+
+install -d -o root -g root -m 700 "$ETC/ip_logger"
+exec 9< "$ETC/ip_logger"
+flock -x -w 30 9
 
 # Code deployed by root must not be handed back to the web account. Preserve
 # modes and groups, and leave secrets and the GeoIP data untouched.
@@ -26,12 +33,18 @@ fi
 install -d -o www-data -g www-data -m 750 "$ROOT/geoip"
 
 # Bootstrap needs a writable error log even when schema initialization fails.
-install -d -o www-data -g adm -m 750 /var/log/ip_logger
-runuser -u www-data -- php -r 'require "/var/www/ip_logger/inc/bootstrap.php"; db_init_schema();'
+install -d -o www-data -g adm -m 750 "$LOG_DIR"
+runuser -u www-data -- php -r 'require $argv[1]; db_init_schema();' "$ROOT/inc/bootstrap.php"
 
-if [ -z "$ADMIN_PASS" ] && grep -qF "'<bcrypt-hash>'" "$ROOT/inc/config.php"; then
-    ADMIN_PASS=$(openssl rand -hex 16)
-    GENERATED=1
+if [ -z "$ADMIN_PASS" ]; then
+    status=$(php "$ROOT/lib/set_admin.php" --status)
+    if [ "$status" = placeholder ]; then
+        ADMIN_PASS=$(openssl rand -hex 16)
+        GENERATED=1
+    elif [ "$status" != configured ]; then
+        printf '%s\n' 'Could not determine the effective admin password status.' >&2
+        exit 1
+    fi
 fi
 
 # Persist a generated password BEFORE its hash is written to config. With
@@ -41,29 +54,60 @@ fi
 # before the hash was applied is harmless: the placeholder is still in place, so
 # the next run regenerates and overwrites it.
 if [ -n "$GENERATED" ]; then
-    install -d -o root -g root -m 700 /etc/ip_logger
-    (umask 077; printf '%s\n' "$ADMIN_PASS" > /etc/ip_logger/admin_pass)
+    (umask 077; printf '%s\n' "$ADMIN_PASS" > "$ETC/ip_logger/admin_pass")
 fi
 
 if [ -n "$ADMIN_PASS" ]; then
     # Via env, not argv: argv is visible to every local user in `ps`.
-    IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "$ADMIN_USER"
+    IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "${admin_args[@]}"
 fi
 
-# Install recurring jobs only after schema and admin setup succeed. A failed
-# re-run leaves any previously installed jobs untouched.
-# No recurring root execution of code stored in the shared web tree. /bin/bash
-# also avoids relying on the checkout/tar preserving an executable bit.
-cat > /etc/cron.d/ip_logger_mmdb <<'EOF'
-# Refresh dbip GeoIP databases on the 2nd of each month.
-17 4 2 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh
+cron="$ETC/cron.d/ip_logger_mmdb"
+logrotate="$ETC/logrotate.d/ip_logger"
+stages=()
+destinations=("$cron" "$logrotate")
+publishing=0
+cleanup_jobs() {
+    local result=$? i stage dest
+    for i in "${!stages[@]}"; do
+        stage=${stages[i]}
+        dest=${destinations[i]}
+        if [ "$publishing" -eq 1 ]; then
+            if [ -f "$stage/previous" ]; then
+                if ! mv -fT -- "$stage/previous" "$dest"; then
+                    printf 'Could not restore %s; backup kept at %s/previous\n' "$dest" "$stage" >&2
+                    continue
+                fi
+            else
+                rm -f -- "$dest" || result=1
+            fi
+        fi
+        rm -f -- "$stage/new" "$stage/previous" || result=1
+        rmdir -- "$stage" || result=1
+    done
+    exit "$result"
+}
+trap cleanup_jobs EXIT
+trap 'exit 1' HUP INT TERM
+
+# Prepare files on their destination filesystems before publishing either one.
+for dest in "${destinations[@]}"; do
+    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+        printf 'Expected a regular file at %s\n' "$dest" >&2
+        exit 1
+    fi
+    stage=$(mktemp -d "${dest%/*}/.iplog.XXXXXXXXXX")
+    stages+=("$stage")
+    if [ -f "$dest" ]; then cp -p -- "$dest" "$stage/previous"; fi
+done
+cat > "${stages[0]}/new" <<'EOF'
+# Refresh on the 2nd and retry missing monthly databases on days 3–5.
+17 4 2-5 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh --scheduled
 EOF
-chown root:root /etc/cron.d/ip_logger_mmdb
-chmod 644 /etc/cron.d/ip_logger_mmdb
 
 # PHP error log (inc/bootstrap.php). Outside /var/log/apache2, where www-data
 # cannot create files; `su` is required by logrotate for a non-root-owned dir.
-cat > /etc/logrotate.d/ip_logger <<'EOF'
+cat > "${stages[1]}/new" <<'EOF'
 /var/log/ip_logger/*.log {
     weekly
     rotate 8
@@ -75,13 +119,21 @@ cat > /etc/logrotate.d/ip_logger <<'EOF'
     create 0640 www-data adm
 }
 EOF
+for stage in "${stages[@]}"; do
+    chown root:root "$stage/new"
+    chmod 644 "$stage/new"
+done
+publishing=1
+mv -fT -- "${stages[0]}/new" "$cron"
+mv -fT -- "${stages[1]}/new" "$logrotate"
+publishing=0
 
 if [ -n "$GENERATED" ]; then
     # Password already saved above (before the hash was applied); never to stdout:
     # deploy output ends up in logs and session transcripts.
-    echo "admin '$ADMIN_USER' created at https://links.example.com/admin/ — password: sudo cat /etc/ip_logger/admin_pass"
+    echo 'Admin login initialized at https://links.example.com/admin/ — password: sudo cat /etc/ip_logger/admin_pass'
 elif [ -n "$ADMIN_PASS" ]; then
-    echo "admin '$ADMIN_USER' password set from ADMIN_PASS"
+    echo 'Admin password set from ADMIN_PASS'
 else
     echo "admin password unchanged (pass ADMIN_PASS=... to set a new one)"
 fi

@@ -3,7 +3,8 @@ declare(strict_types=1);
 
 require __DIR__ . '/inc/bootstrap.php';
 
-$path = trim((string)parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH), '/');
+$request_path = explode('?', $_SERVER['REQUEST_URI'] ?? '/', 2)[0];
+$path = trim($request_path, '/');
 $qs = $_SERVER['QUERY_STRING'] ?? '';
 
 // Root and *.{gif,png,jpg,webp} → pixel mode.
@@ -13,8 +14,8 @@ if ($path === '' || $path === 'index.php' || preg_match('~\.(gif|png|jpe?g|webp)
     exit;
 }
 
-if (preg_match('~^[A-Za-z0-9_-]{3,32}$~', $path)) {
-    handle_click($path, $qs);
+if (($slug = request_slug($request_path)) !== null) {
+    handle_click($slug, $qs);
     exit;
 }
 
@@ -59,7 +60,7 @@ function handle_pixel(string $path, string $qs): void {
     try {
         insert_visit($visit);
     } catch (\Throwable $e) {
-        error_log('pixel insert_visit failed: ' . $e->getMessage());
+        log_db_error('pixel insert_visit failed', $e);
     }
 
     try {
@@ -110,20 +111,18 @@ function handle_click(string $slug, string $qs): void {
     ] + $geo;
 
     // The redirect is the primary function and must happen even if the visit
-    // row cannot be written. On insert failure $id stays 0; the click page then
-    // posts v=0, which fp.php rejects (no fabricated visit_id), and the browser
-    // still redirects to target_url regardless.
+    // row cannot be written. With no visit ID, the page skips fingerprinting.
     $id = 0;
     try {
         $id = insert_visit($visit);
     } catch (\Throwable $e) {
-        error_log('click insert_visit failed: ' . $e->getMessage());
+        log_db_error('click insert_visit failed', $e);
     }
     if ($id > 0) {
         try {
             increment_slug_visits((int)$row['id']);
         } catch (\Throwable $e) {
-            error_log('click increment failed: ' . $e->getMessage());
+            log_db_error('click increment failed', $e);
         }
     }
 
@@ -172,7 +171,7 @@ function serve_click_html(int $visit_id, string $target, ?string $public_title =
     $vid = (int)$visit_id;
     // JSON_HEX_*: a "</script>" inside the URL must not close the script tag.
     $target_js = json_encode($target, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-    $target_safe = htmlspecialchars($target, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $target_safe = htmlspecialchars($target, ENT_QUOTES | ENT_HTML5 | ENT_SUBSTITUTE, 'UTF-8');
     $has_title = $public_title !== null && $public_title !== '';
     $has_description = $public_description !== null && $public_description !== '';
     ?><!DOCTYPE html>
@@ -192,16 +191,29 @@ function serve_click_html(int $visit_id, string $target, ?string $public_title =
 <style>html,body{margin:0;background:#fafafa;font-family:system-ui,sans-serif;color:#888}
 .c{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:14px}</style>
 </head><body>
-<div class="c">Loading…</div>
+<div class="c"><a href="<?= $target_safe ?>" id="continue">Continue to destination</a></div>
 <noscript><meta http-equiv="refresh" content="0;url=<?= $target_safe ?>"></noscript>
 <script>
+(function () {
+  var target = <?= $target_js ?>;
+  var link = document.getElementById('continue');
+  var redirected = false;
+  window.goToTarget = function () {
+    if (redirected) return;
+    redirected = true;
+    location.replace(target);
+  };
+  link.onclick = function (event) {
+    if (!event || !event.preventDefault) return true;
+    event.preventDefault();
+    window.goToTarget();
+  };
+  <?php if ($vid > 0): ?>setTimeout(window.goToTarget, 1500);<?php else: ?>window.goToTarget();<?php endif ?>
+})();
+</script>
+<?php if ($vid > 0): ?>
+<script>
 const VID = <?= $vid ?>;
-const TARGET = <?= $target_js ?>;
-let redirected = false;
-function go(){ if (redirected) return; redirected = true; location.replace(TARGET); }
-// Guaranteed redirect: an independent hard deadline that fires even if the
-// fingerprint collection stalls (e.g. OfflineAudioContext never resolves).
-setTimeout(go, 1500);
 function withTimeout(p, ms){ return Promise.race([Promise.resolve(p).catch(function(){}), new Promise(function(r){ setTimeout(function(){ r(undefined) }, ms) })]); }
 async function hash(s){
   try{
@@ -216,12 +228,12 @@ async function collect(fp){
   try { fp.tz = Intl.DateTimeFormat().resolvedOptions().timeZone } catch(e){}
   fp.tzOff = new Date().getTimezoneOffset();
   fp.scr = [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth];
-  fp.dpr = window.devicePixelRatio || 1;
-  fp.cores = navigator.hardwareConcurrency || null;
-  fp.mem = navigator.deviceMemory || null;
+  fp.dpr = Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : null;
+  fp.cores = Number.isFinite(navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : null;
+  fp.mem = Number.isFinite(navigator.deviceMemory) ? navigator.deviceMemory : null;
   fp.plat = navigator.platform || null;
   fp.langs = navigator.languages || [navigator.language];
-  fp.touch = navigator.maxTouchPoints || 0;
+  fp.touch = Number.isFinite(navigator.maxTouchPoints) ? navigator.maxTouchPoints : null;
   fp.cookies = navigator.cookieEnabled;
   fp.dnt = navigator.doNotTrack || (window.doNotTrack || null);
   // canvas
@@ -303,12 +315,9 @@ async function send(fp){
   const fp = {};
   try { if (!await withTimeout(collect(fp), 1000)) fp.to = 1 } catch(e){ fp.err = String(e).slice(0,200) }
   send({...fp}); // Snapshot partial results; keepalive outlives navigation.
-  go();      // redirect once the fingerprint is on its way — setTimeout above is the hard fallback
+  window.goToTarget();
 })();
 </script>
+<?php endif ?>
 </body></html><?php
-}
-
-function fastcgi_finish_request_safe(): void {
-    if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
 }

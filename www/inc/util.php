@@ -110,25 +110,36 @@ function redact_query(?string $qs): ?string {
     // of known-sensitive keys so it is neither stored nor forwarded.
     if ($qs === null || $qs === '') return $qs;
     static $secret = '~^(token|key|secret|password|passwd|pwd|auth|apikey|api_key|access_token|session|sig|signature)$~i';
-    $out = [];
-    foreach (preg_split('~[&;]~', $qs) as $pair) {
+    $parts = preg_split('~([&;])~', $qs, -1, PREG_SPLIT_DELIM_CAPTURE);
+    for ($i = 0; $i < count($parts); $i += 2) {
+        $pair = $parts[$i];
         $kv = explode('=', $pair, 2);
         $root = explode('[', urldecode($kv[0]), 2)[0];
         if (count($kv) === 2 && preg_match($secret, $root)) {
-            $kv[1] = 'REDACTED';
+            $parts[$i] = $kv[0] . '=REDACTED';
         }
-        $out[] = implode('=', $kv);
     }
-    return implode('&', $out);
+    return implode('', $parts);
 }
 
 function redact_url(?string $url): ?string {
     if ($url === null || $url === '') return $url;
-    // Keep the URL structure intact; only stored/displayed copies are scrubbed.
-    $parts = explode('#', $url, 2);
-    $query = explode('?', $parts[0], 2);
-    if (count($query) === 2) $parts[0] = $query[0] . '?' . redact_query($query[1]);
-    return implode('#', $parts);
+    [$address, $fragment] = array_pad(explode('#', $url, 2), 2, '');
+    [$path, $query] = array_pad(explode('?', $address, 2), 2, null);
+    $path = preg_replace('~^((?:[a-z][a-z0-9+.-]*:)?//)[^/]*@~i', '$1', $path);
+    // Preserve short named anchors, drop fragments that can contain route data.
+    $anchor = preg_match('~\A[A-Za-z][A-Za-z0-9_-]{0,31}\z~', $fragment) ? '#' . $fragment : '';
+    return $path . ($query === null ? '' : '?' . redact_query($query)) . $anchor;
+}
+
+function has_value(mixed $value): bool {
+    return $value !== null && $value !== '';
+}
+
+function site_timestamp(?string $utc, string $format = 'Y-m-d H:i:s T'): string {
+    if ($utc === null || $utc === '') return '';
+    return (new DateTimeImmutable($utc, new DateTimeZone('UTC')))
+        ->setTimezone(new DateTimeZone(date_default_timezone_get()))->format($format);
 }
 
 function log_db_error(string $context, Throwable $e): void {
@@ -136,6 +147,12 @@ function log_db_error(string $context, Throwable $e): void {
     // SQLSTATE and the driver code give diagnostics without retaining inputs.
     $driver = $e instanceof PDOException ? ($e->errorInfo[1] ?? 'unknown') : 'none';
     error_log($context . ': ' . get_class($e) . ' code=' . $e->getCode() . ' driver=' . $driver);
+}
+
+function request_slug(string $path): ?string {
+    if (!preg_match('~\A/([^/]+)/?\z~', $path, $match)) return null;
+    $slug = rawurldecode($match[1]);
+    return preg_match('~\A[A-Za-z0-9_-]{3,32}\z~', $slug) ? $slug : null;
 }
 
 function local_target_slug(string $url, string $base): ?string {
@@ -150,27 +167,59 @@ function local_target_slug(string $url, string $base): ?string {
     if ($port !== $basePort && !(in_array($port, [80, 443], true) && in_array($basePort, [80, 443], true))) return null;
     // Browsers resolve dot segments before the next request, including %2e.
     $segments = [];
-    foreach (explode('/', rawurldecode($u['path'] ?? '')) as $segment) {
-        if ($segment === '..') { array_pop($segments); continue; }
-        if ($segment !== '' && $segment !== '.') $segments[] = $segment;
+    foreach (explode('/', substr($u['path'] ?? '', 1)) as $segment) {
+        $decoded = rawurldecode($segment);
+        if ($decoded === '..') { array_pop($segments); continue; }
+        if ($decoded !== '.') $segments[] = $segment;
     }
-    $path = implode('/', $segments);
-    return preg_match('~^[A-Za-z0-9_-]{3,32}$~', $path) ? strtolower($path) : null;
+    $slug = request_slug('/' . implode('/', $segments));
+    return $slug === null ? null : strtolower($slug);
 }
 
-function slug_target_cycles(string $slug, string $target, string $base, array $rows): bool {
-    // Slugs are ASCII and MariaDB's unicode_ci key comparison ignores case.
-    $targets = [];
-    foreach ($rows as $row) $targets[strtolower($row['slug'])] = $row['target_url'];
-    $targets[strtolower($slug)] = $target;
+function target_has_cycle(string $slug, string $target, string $base, callable $lookup): bool {
     $seen = [strtolower($slug) => true];
     while (($next = local_target_slug($target, $base)) !== null) {
         if (isset($seen[$next])) return true;
-        if (!isset($targets[$next])) return false;
+        $target = $lookup($next);
+        if ($target === null) return false;
         $seen[$next] = true;
-        $target = $targets[$next];
     }
     return false;
+}
+
+function inspect_slug(string $slug, string $base, array $rows): array {
+    $bySlug = $incoming = [];
+    foreach ($rows as $row) {
+        $key = strtolower($row['slug']);
+        $bySlug[$key] = $row;
+        $target = local_target_slug($row['target_url'], $base);
+        if ($target !== null) $incoming[$target][] = $key;
+    }
+    $key = strtolower($slug);
+    $path = $seen = [];
+    $status = 'external destination';
+    for ($next = $key; $next !== null; $next = local_target_slug($bySlug[$next]['target_url'], $base)) {
+        $path[] = $bySlug[$next]['slug'] ?? $next;
+        if (isset($seen[$next])) { $status = 'cycle'; break; }
+        if (!isset($bySlug[$next])) { $status = 'missing link'; break; }
+        if (!$bySlug[$next]['enabled']) { $status = 'disabled link'; break; }
+        if ($bySlug[$next]['expired']) { $status = 'expired link'; break; }
+        $seen[$next] = true;
+    }
+
+    $queue = [$key];
+    $seen = [$key => true];
+    $direct = $indirect = [];
+    for ($i = 0; $i < count($queue); $i++) {
+        foreach ($incoming[$queue[$i]] ?? [] as $parent) {
+            if (isset($seen[$parent])) continue;
+            $queue[] = $parent;
+            $seen[$parent] = true;
+            if ($i === 0) $direct[] = $bySlug[$parent]['slug'];
+            else $indirect[] = $bySlug[$parent]['slug'];
+        }
+    }
+    return [$path, $status, $direct, $indirect];
 }
 
 function looks_like_proxy(array $headers): bool {
@@ -243,4 +292,8 @@ function tg_escape(string $s): string {
 
 function transparent_gif(): string {
     return base64_decode('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==');
+}
+
+function fastcgi_finish_request_safe(): void {
+    if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
 }

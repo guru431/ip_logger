@@ -6,11 +6,13 @@ function db(): PDO {
     if ($pdo === null) {
         $cfg = $GLOBALS['CFG']['db'];
         $dsn = "mysql:host={$cfg['host']};dbname={$cfg['name']};charset=utf8mb4";
-        $pdo = new PDO($dsn, $cfg['user'], $cfg['pass'], [
+        $conn = new PDO($dsn, $cfg['user'], $cfg['pass'], [
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES   => false,
         ]);
+        $conn->exec("SET time_zone = '+00:00'");
+        $pdo = $conn;
     }
     return $pdo;
 }
@@ -112,6 +114,34 @@ SQL;
     }
     // Idempotent migration for hosts installed before public link previews.
     $pdo->exec('ALTER TABLE slugs ADD COLUMN IF NOT EXISTS public_title VARCHAR(120) DEFAULT NULL, ADD COLUMN IF NOT EXISTS public_description VARCHAR(300) DEFAULT NULL');
+    redact_stored_urls($pdo);
+}
+
+function redact_stored_urls(PDO $pdo): void {
+    // Catch up existing analytics rows in bounded batches. New visits are
+    // already redacted. Leave the actual redirect targets in slugs untouched.
+    $last = $pdo->query('SELECT MAX(id) FROM visits')->fetchColumn();
+    if ($last === null) return;
+    $read = $pdo->prepare("SELECT id, target_url, referer,
+        JSON_UNQUOTE(JSON_EXTRACT(headers_json, '$.referer')) AS header_referer
+        FROM visits WHERE id > ? AND id <= ? ORDER BY id LIMIT 500");
+    $update = $pdo->prepare("UPDATE visits SET target_url = ?, referer = ?,
+        headers_json = CASE WHEN ? THEN JSON_SET(headers_json, '$.referer', ?) ELSE headers_json END WHERE id = ?");
+    $after = 0;
+    do {
+        $read->execute([$after, $last]);
+        $rows = $read->fetchAll();
+        foreach ($rows as $row) {
+            $after = $row['id'];
+            $target = redact_url($row['target_url']);
+            $referer = redact_url($row['referer']);
+            $header = redact_url($row['header_referer']);
+            $headerChanged = $header !== $row['header_referer'];
+            if ($target !== $row['target_url'] || $referer !== $row['referer'] || $headerChanged) {
+                $update->execute([$target, $referer, (int)$headerChanged, $header, $after]);
+            }
+        }
+    } while (count($rows) === 500);
 }
 
 function find_slug(string $slug): ?array {
@@ -127,10 +157,119 @@ function find_slug(string $slug): ?array {
 
 function slug_has_cycle(string $slug, string $target): bool {
     $base = $GLOBALS['CFG']['site']['base'];
-    if (local_target_slug($target, $base) === null) return false;
     // Include disabled/expired links: re-enabling one must not create a cycle.
-    $rows = db()->query('SELECT slug, target_url FROM slugs')->fetchAll();
-    return slug_target_cycles($slug, $target, $base, $rows);
+    return target_has_cycle($slug, $target, $base, static function (string $next): ?string {
+        static $st = null;
+        $st ??= db()->prepare('SELECT target_url FROM slugs WHERE slug = ?');
+        $st->execute([$next]);
+        $target = $st->fetchColumn();
+        $st->closeCursor();
+        return $target === false ? null : $target;
+    });
+}
+
+function create_slug(string $slug, string $target, string $label, string $title, string $description): bool {
+    $pdo = db();
+    // Serialize graph validation and publication across administrator sessions.
+    $name = 'iplog:slugs:' . substr(hash('sha256', $GLOBALS['CFG']['db']['name']), 0, 48);
+    $lock = $pdo->prepare('SELECT GET_LOCK(?, 5)');
+    $lock->execute([$name]);
+    if ((int)$lock->fetchColumn() !== 1) throw new RuntimeException('slug graph lock unavailable');
+    try {
+        if (slug_has_cycle($slug, $target)) return false;
+        $pdo->prepare('INSERT INTO slugs (slug, target_url, label, public_title, public_description) VALUES (?,?,?,?,?)')
+            ->execute([$slug, $target, $label !== '' ? $label : null, $title !== '' ? $title : null,
+                $description !== '' ? $description : null]);
+        return true;
+    } finally {
+        $pdo->prepare('DO RELEASE_LOCK(?)')->execute([$name]);
+    }
+}
+
+function change_slug(int $id, ?int $enabled): string {
+    $pdo = db();
+    $pdo->beginTransaction();
+    try {
+        $st = $pdo->prepare('SELECT enabled FROM slugs WHERE id = ? FOR UPDATE');
+        $st->execute([$id]);
+        $row = $st->fetch();
+        if (!$row) {
+            $result = 'missing';
+        } elseif ($enabled === null) {
+            $st = $pdo->prepare('DELETE FROM slugs WHERE id = ?');
+            $st->execute([$id]);
+            if ($st->rowCount() !== 1) throw new RuntimeException('slug was not deleted');
+            $result = 'deleted';
+        } elseif ($row['enabled'] !== null && (int)$row['enabled'] === $enabled) {
+            $result = 'unchanged';
+        } else {
+            $pdo->prepare('UPDATE slugs SET enabled = ? WHERE id = ?')->execute([$enabled, $id]);
+            $result = 'updated';
+        }
+        $pdo->commit();
+        return $result;
+    } finally {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+    }
+}
+
+function visit_journal(array $filters, int $days): array {
+    $pdo = db();
+    $pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    $pdo->beginTransaction();
+    try {
+        $now = new DateTimeImmutable($pdo->query('SELECT CURRENT_TIMESTAMP')->fetchColumn(), new DateTimeZone('UTC'));
+        $today = $now->setTimezone(new DateTimeZone(date_default_timezone_get()))->setTime(0, 0)
+            ->setTimezone($now->getTimezone())->format('Y-m-d H:i:s');
+        $where = ['1=1'];
+        $args = [];
+        foreach (['kind', 'slug', 'country_code', 'ip'] as $column) {
+            if (!isset($filters[$column])) continue;
+            if ($column === 'ip' && $filters[$column] === false) {
+                $where[] = '0=1';
+                continue;
+            }
+            $where[] = "v.$column = ?";
+            $args[] = $filters[$column];
+        }
+        if ($days > 0) {
+            $where[] = 'v.ts >= ?';
+            $args[] = $now->sub(new DateInterval("P{$days}D"))->format('Y-m-d H:i:s');
+        }
+        $where = implode(' AND ', $where);
+        $st = $pdo->prepare("SELECT v.*, f.canvas_hash, f.webgl_renderer, f.timezone, f.headless_score, f.screen_w, f.screen_h, f.platform
+            FROM visits v LEFT JOIN fingerprints f ON f.id = v.fingerprint_id
+            WHERE $where ORDER BY v.ts DESC, v.id DESC LIMIT 500");
+        $st->execute($args);
+        $rows = $st->fetchAll();
+
+        $st = $pdo->prepare("SELECT COUNT(*) FROM visits v WHERE $where");
+        $st->execute($args);
+        $matched = (int)$st->fetchColumn();
+        $st = $pdo->prepare('SELECT COUNT(*) AS total, COUNT(CASE WHEN ts >= ? THEN 1 END) AS today FROM visits');
+        $st->execute([$today]);
+        $totals = $st->fetch();
+        $pdo->commit();
+        return [$rows, $matched, (int)$totals['total'], (int)$totals['today']];
+    } finally {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+    }
+}
+
+function delete_visit(int $id): bool {
+    $pdo = db();
+    $pdo->beginTransaction();
+    try {
+        $st = $pdo->prepare('SELECT id FROM visits WHERE id = ? FOR UPDATE');
+        $st->execute([$id]);
+        if ($st->fetchColumn() === false) return false;
+        $pdo->prepare('DELETE FROM fingerprints WHERE visit_id = ?')->execute([$id]);
+        $pdo->prepare('DELETE FROM visits WHERE id = ?')->execute([$id]);
+        $pdo->commit();
+        return true;
+    } finally {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+    }
 }
 
 function increment_slug_visits(int $id): void {
@@ -138,16 +277,12 @@ function increment_slug_visits(int $id): void {
 }
 
 function insert_visit(array $v): int {
-    // Length-limited VARCHAR columns fed from attacker-controlled headers and
-    // the query string. Strict-mode MariaDB rejects over-long values with
-    // "Data too long" (→ uncaught PDOException → HTTP 500, so a legit click
-    // with long UTM params loses its redirect), so cut to the schema sizes.
-    // UA-derived browser_v / os are already cut by parse_ua().
+    // Repair textual request fields before truncation. The packed IP is binary.
     static $maxlen = ['forwarded_for' => 255, 'accept_lang' => 255, 'request_path' => 255, 'query_string' => 512];
-    foreach ($maxlen as $c => $n) {
-        if (isset($v[$c]) && is_string($v[$c]) && mb_strlen($v[$c], 'UTF-8') > $n) {
-            $v[$c] = mb_substr($v[$c], 0, $n, 'UTF-8');
-        }
+    foreach (['forwarded_for', 'user_agent', 'accept_lang', 'referer', 'target_url', 'request_path', 'query_string'] as $column) {
+        if (!isset($v[$column])) continue;
+        $value = mb_scrub($v[$column], 'UTF-8');
+        $v[$column] = isset($maxlen[$column]) ? mb_substr($value, 0, $maxlen[$column], 'UTF-8') : $value;
     }
     $cols = [
         'kind', 'slug', 'target_url', 'ip', 'ip_str', 'forwarded_for', 'user_agent',
@@ -221,6 +356,8 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     $st = db()->prepare($sql);
     $st->execute(array_values($cols));
     $fp_id = (int)db()->lastInsertId();
-    db()->prepare("UPDATE visits SET fingerprint_id = ? WHERE id = ?")->execute([$fp_id, $visit_id]);
+    $st = db()->prepare("UPDATE visits SET fingerprint_id = ? WHERE id = ?");
+    $st->execute([$fp_id, $visit_id]);
+    if ($st->rowCount() !== 1) throw new RuntimeException('fingerprint was not linked to its visit');
     return $fp_id;
 }

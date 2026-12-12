@@ -3,36 +3,22 @@ declare(strict_types=1);
 require __DIR__ . '/_common.php';
 admin_auth_or_login();
 
-$kind    = $_GET['kind']    ?? '';
-$slug    = trim((string)($_GET['slug']    ?? ''));
-$country = trim((string)($_GET['country'] ?? ''));
-$ip      = trim((string)($_GET['ip']      ?? ''));
-$days    = (int)($_GET['days'] ?? 7);
-$days    = max(0, min(3650, $days));
+$text = static fn(string $key): string => is_string($_GET[$key] ?? null) ? trim($_GET[$key]) : '';
+$kind = $text('kind');
+$slug = $text('slug');
+$country = $text('country');
+$ip = $text('ip');
+$days = filter_var($_GET['days'] ?? 7, FILTER_VALIDATE_INT);
+$days = $days === false ? 7 : max(0, min(3650, $days));
 
-$where = ['1=1'];
-$args  = [];
-if (in_array($kind, ['pixel', 'click'], true)) { $where[] = 'v.kind = ?'; $args[] = $kind; }
-if ($slug !== '')    { $where[] = 'v.slug = ?';         $args[] = $slug; }
-if ($country !== '') { $where[] = 'v.country_code = ?'; $args[] = strtoupper($country); }
-if ($ip !== '')      { $where[] = 'v.ip_str = ?';       $args[] = $ip; }
-if ($days > 0)       { $where[] = 'v.ts >= NOW() - INTERVAL ' . $days . ' DAY'; }
-
-$sql = "SELECT v.*, f.canvas_hash, f.webgl_renderer, f.timezone, f.headless_score, f.screen_w, f.screen_h, f.platform
-        FROM visits v LEFT JOIN fingerprints f ON f.id = v.fingerprint_id
-        WHERE " . implode(' AND ', $where) . "
-        ORDER BY v.ts DESC LIMIT 500";
-
-$st = db()->prepare($sql);
-$st->execute($args);
-$rows = $st->fetchAll();
-
-$st = db()->prepare('SELECT COUNT(*) FROM visits v WHERE ' . implode(' AND ', $where));
-$st->execute($args);
-$matched = (int)$st->fetchColumn();
-
-$tot = (int)db()->query('SELECT COUNT(*) FROM visits')->fetchColumn();
-$today = (int)db()->query('SELECT COUNT(*) FROM visits WHERE ts >= CURRENT_DATE')->fetchColumn();
+$filters = [];
+if (in_array($kind, ['pixel', 'click'], true)) $filters['kind'] = $kind;
+if ($slug !== '') $filters['slug'] = $slug;
+if ($country !== '') $filters['country_code'] = strtoupper($country);
+if (isset($_GET['ip']) && !is_string($_GET['ip'])) $filters['ip'] = false;
+if ($ip !== '') $filters['ip'] = filter_var($ip, FILTER_VALIDATE_IP) === false ? false : inet_pton($ip);
+$bad_ip = ($filters['ip'] ?? null) === false;
+[$rows, $matched, $tot, $today] = visit_journal($filters, $days);
 
 header_html('visits');
 ?>
@@ -52,6 +38,10 @@ header_html('visits');
   </form>
   <span class="dim">total (all): <b><?= $tot ?></b> | today (all): <b><?= $today ?></b> | matched: <b><?= $matched ?></b> | shown: <b><?= count($rows) ?></b></span>
 </div>
+<?php if ($bad_ip): ?><p class="warn" role="alert">Enter a valid IPv4 or IPv6 address.</p><?php endif ?>
+<?php if (isset($_SESSION['visit_notice'])): ?>
+<p role="status"><?= htmlspecialchars($_SESSION['visit_notice']) ?></p>
+<?php unset($_SESSION['visit_notice']); endif ?>
 
 <table>
 <thead><tr>
@@ -59,7 +49,7 @@ header_html('visits');
 <th>ip</th><th>browser</th><th>fp</th><th>id</th>
 </tr></thead><tbody>
 <?php foreach ($rows as $r):
-  $tsHm  = htmlspecialchars(substr((string)$r['ts'], 0, 16));
+  $tsHm  = htmlspecialchars(site_timestamp($r['ts'], 'Y-m-d H:i'));
   $kcls  = $r['kind'] === 'click' ? 'kind-click' : 'kind-pixel';
   $what  = $r['slug'] ?: $r['request_path'];
   $flag  = flag_emoji($r['country_code']);
@@ -74,7 +64,7 @@ header_html('visits');
 <tr>
   <td class="dim"><?= $tsHm ?></td>
   <td class="<?= $kcls ?>"><?= $r['kind'] ?><?= $r['is_proxy'] ? ' <span class="warn">⚠</span>' : '' ?></td>
-  <td><code><?= htmlspecialchars((string)$what) ?></code><?php if ($r['target_url']): ?><br><span class="url dim" title="<?= htmlspecialchars($r['target_url']) ?>">→ <?= htmlspecialchars($r['target_url']) ?></span><?php endif ?></td>
+  <td><code><?= htmlspecialchars((string)$what) ?></code><?php if ($r['target_url']): $target = htmlspecialchars(redact_url($r['target_url'])); ?><br><span class="url dim" title="<?= $target ?>">→ <?= $target ?></span><?php endif ?></td>
   <td><?= $flag ?> <?= $loc ?></td>
   <td><?= $asn ?></td>
   <td><code><?= htmlspecialchars((string)$r['ip_str']) ?></code></td>
