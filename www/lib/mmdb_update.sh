@@ -25,13 +25,6 @@ else
     exit "$status"
 fi
 
-# Private, unpredictable staging on the destination filesystem keeps promotion
-# atomic and prevents following a pre-created staging symlink.
-umask 022
-staging=$(mktemp -d "$GEO_DIR/.update.XXXXXXXXXX")
-trap 'rm -f -- "$staging/city.mmdb" "$staging/asn.mmdb" "$staging/month"; rmdir -- "$staging"' EXIT
-
-# city and asn are independent downloads: a failed one must not skip the other.
 failed=0
 report() {
     if ! logger -t "$LOG_TAG" "$1"; then
@@ -39,6 +32,32 @@ report() {
         failed=1
     fi
 }
+
+# Recover from interrupted runs after acquiring the same lock used by writers.
+# Do not follow links or remove nested and unexpected files.
+if ! find -P "$GEO_DIR" -mindepth 1 -maxdepth 1 -type d -uid "$EUID" \
+    -name '.update.??????????' -mmin +1440 -exec "$BASH" -c '
+        status=0
+        for abandoned; do
+            if ! find -P "$abandoned" -mindepth 1 -maxdepth 1 -type f \
+                \( -name city.mmdb -o -name asn.mmdb -o -name month \) -delete ||
+                ! rmdir -- "$abandoned"; then
+                status=1
+            fi
+        done
+        exit "$status"
+    ' bash {} +; then
+    report 'failed to clean abandoned update staging'
+    failed=1
+fi
+
+# Private, unpredictable staging on the destination filesystem keeps promotion
+# atomic and prevents following a pre-created staging symlink.
+umask 022
+staging=$(mktemp -d "$GEO_DIR/.update.XXXXXXXXXX")
+trap 'rm -f -- "$staging/city.mmdb" "$staging/asn.mmdb" "$staging/month"; rmdir -- "$staging"' EXIT
+
+# city and asn are independent downloads: a failed one must not skip the other.
 for kind in city asn; do
     url="https://download.db-ip.com/free/dbip-${kind}-lite-${M}.mmdb.gz"
     tmp="${staging}/${kind}.mmdb"

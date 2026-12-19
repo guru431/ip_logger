@@ -19,7 +19,7 @@ function admin_config(string $file): array {
         PHP;
         $env = getenv();
         unset($env['ADMIN_PASS'], $env['IPLOG_ADMIN_PASS']);
-        $child = proc_open(['timeout', '--kill-after=2s', '10s', 'runuser', '-u', 'www-data', '--', PHP_BINARY,
+        $child = proc_open(['/usr/bin/timeout', '--kill-after=2s', '10s', '/usr/sbin/runuser', '-u', 'www-data', '--', PHP_BINARY,
             '-d', 'display_errors=0', '-d', 'log_errors=0', '-r', $reader, $file],
             [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, null, $env);
         if (!is_resource($child)) throw new RuntimeException('Cannot read config.php as www-data');

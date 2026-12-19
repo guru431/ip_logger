@@ -77,7 +77,8 @@ Tracking pixel and click tracker for self-hosted deployments.
 
 Cron устанавливает `setup.sh`. Обновление начинается 2-го числа, с 3-го по 5-е повторяются только
 неудавшиеся обновления за текущий месяц. Месяц фиксируется отдельно для каждой базы после её установки.
-Updater запускается от www-data и использует `flock` для блокировки одновременных запусков. Файлы
+Updater запускается от www-data и использует `flock` для блокировки одновременных запусков. Под этой
+блокировкой он очищает свои временные каталоги старше суток, оставшиеся после прерываний. Файлы
 скачиваются в закрытый временный каталог внутри `geoip/`. Проверка использует `city()` и `asn()` из
 GeoIp2, как и сайт. Замена атомарна для каждой базы. Сбой одной базы сохраняет её текущий файл и
 позволяет обработать вторую. Ручной запуск без `--scheduled` проверяет и обновляет обе базы.
@@ -224,7 +225,7 @@ Follow-up при получении fingerprint:
    ```
 
 2. На хосте настройте MariaDB (`ip_logger`, пользователь `iplog` с правами на `ip_logger.*`), PHP 8.4
-   с расширениями из `composer.json` и POSIX, Composer, `curl`, `gzip`, `openssl`, `timeout` и `flock`. Настройки vhost `links.example.com`
+   с расширениями из `composer.json` и POSIX, Composer, `curl`, `gzip`, `openssl`, `timeout`, `runuser` и `flock`. Настройки vhost `links.example.com`
 3. Скопируйте `inc/config.php.example` в `inc/config.php`, задайте TG-токен и chat ID (либо используйте
    `IP_LOGGER_TG_*`). Запишите пароль БД в `.iplog_db_pass`. Оба файла создайте от `www-data` с режимом `600`.
 4. Выполните `composer install --working-dir=/var/www/ip_logger`. Затем запустите

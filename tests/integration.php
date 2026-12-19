@@ -111,25 +111,26 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     ensure((int)$pdo->query("SELECT COUNT(*) FROM slugs WHERE slug IN ('one', 'two')")->fetchColumn() === 1,
         'only one mutual link persisted in the database');
     $base = $GLOBALS['CFG']['site']['base'];
-    ensure(create_slug('chain1', "$base/%63hain2/", '', '', '') && create_slug('chain2', "$base/chain3", '', '', '')
-        && create_slug('chain3', 'https://destination.example', '', 'Public title', 'Public description'),
-        'encoded and trailing-slash routes can lead to a finite chain');
+    ensure(create_slug('Chain1', "$base/%43HAIN2/", '', '', '') && create_slug('cHaIn2', "$base/chain3", '', '', '')
+        && create_slug('CHAIN3', 'https://destination.example', '', 'Public title', 'Public description'),
+        'mixed-case, encoded and trailing-slash routes can lead to a finite chain');
     $lookups = [];
     $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [ObservedStatement::class, [static function (string $sql, ?array $args) use (&$lookups): void {
         $lookups[] = [$sql, $args];
     }]]);
     try {
-        $cycle = slug_has_cycle('chain1', "$base/%63hain2/");
+        $cycle = slug_has_cycle('Chain1', "$base/%43HAIN2/");
     } finally {
         $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
     }
     ensure(!$cycle && $lookups === [['SELECT target_url FROM slugs WHERE slug = ?', ['chain2']],
         ['SELECT target_url FROM slugs WHERE slug = ?', ['chain3']]], 'cycle check reads only the links on the requested path');
     $rows = $pdo->query('SELECT *, 0 AS expired FROM slugs')->fetchAll();
-    ensure(inspect_slug('chain1', $base, $rows) === [['chain1', 'chain2', 'chain3'], 'external destination', [], []]
-        && inspect_slug('chain3', $base, $rows) === [['chain3'], 'external destination', ['chain2'], ['chain1']]
+    ensure(find_slug(request_slug('/%43hain2/'))['slug'] === 'cHaIn2'
+        && inspect_slug('chain1', $base, $rows) === [['Chain1', 'cHaIn2', 'CHAIN3'], 'external destination', [], []]
+        && inspect_slug('chain3', $base, $rows) === [['CHAIN3'], 'external destination', ['cHaIn2'], ['Chain1']]
         && (int)$pdo->query('SELECT COUNT(*) FROM visits')->fetchColumn() === 0,
-        'route inspection finds both dependency levels without generating visits');
+        'route lookup and inspection ignore case and return stored spelling without generating visits');
     $chain3 = (int)find_slug('chain3')['id'];
     ensure(change_slug($chain3, 0) === 'updated' && change_slug($chain3, 0) === 'unchanged'
         && change_slug($chain3, null) === 'deleted' && change_slug($chain3, 1) === 'missing'

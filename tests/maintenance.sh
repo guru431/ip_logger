@@ -183,6 +183,22 @@ if compgen -G "$IPLOG_TEST_GEO/.update.*" > /dev/null; then
     exit 1
 fi
 printf '  ok   updater cleans private staging after success and failures\n'
+
+abandoned="$IPLOG_TEST_GEO/.update.a123456789"
+recent="$IPLOG_TEST_GEO/.update.b123456789"
+unrelated="$IPLOG_TEST_GEO/.update-not-staging"
+mkdir -- "$abandoned" "$recent" "$unrelated"
+printf 'partial data\n' > "$abandoned/city.mmdb"
+touch -d '2 days ago' "$abandoned" "$unrelated"
+IPLOG_TEST_MODE=locked bash "$IPLOG_TEST_SCRIPT" --scheduled
+[ -f "$abandoned/city.mmdb" ]
+bash "$IPLOG_TEST_SCRIPT" --scheduled
+if [ -e "$abandoned" ] || [ ! -d "$recent" ] || [ ! -d "$unrelated" ]; then
+    printf 'FAIL: updater did not limit recovery to abandoned staging\n' >&2
+    exit 1
+fi
+printf '  ok   updater reclaims abandoned staging only after acquiring the lock\n'
+
 if IPLOG_TEST_UID=0 bash "$IPLOG_TEST_SCRIPT" > "$fixture/root-output" 2>&1; then
     printf 'FAIL: updater accepted execution as root\n' >&2
     exit 1
@@ -207,6 +223,12 @@ return [
 ];
 EOF
 cp "$project/www/lib/set_admin.php" "$site/lib/set_admin.php"
+if [[ "$OSTYPE" == linux* && "$EUID" -eq 0 ]]; then
+    # Let the www-data subprocess traverse the fixture to read config.php.
+    chmod 711 "$fixture"
+    [ "$(PATH="$fixture/bin" "$real_php" "$site/lib/set_admin.php" --status)" = configured ]
+    printf '  ok   set_admin reads config as www-data with a restricted PATH\n'
+fi
 printf 'db password fixture\n' > "$site/.iplog_db_pass"
 printf 'code fixture\n' > "$site/lib/mmdb_update.sh"
 install() {
