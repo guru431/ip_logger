@@ -1,257 +1,126 @@
-# ip_logger — links.example.com
+<p align="center">
+  <img src="docs/icon.svg" alt="" width="72" height="72">
+</p>
 
-Tracking pixel and click tracker for self-hosted deployments.
+<h1 align="center">ip_logger</h1>
 
-## Назначение
+<p align="center">
+  <strong>Self-hosted analytics for your email newsletters and shared links.</strong><br>
+  Compare image loads with link clicks, inspect redirect paths and get Telegram alerts.
+</p>
 
-Два режима в одном эндпоинте:
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a><br>
+  <a href="#features">Features</a> · <a href="#screenshots">Screenshots</a> ·
+  <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
+</p>
 
-| URL | Назначение | Поведение |
-|-----|------------|-----------|
-| `https://links.example.com/i.gif?<любой-маркер>` | **Email-трекинг (загрузка пикселя)** — вставляется как `<img>` в HTML-письмо | Лог + отдача 1×1 transparent GIF |
-| `https://links.example.com/<slug>` | **Click-трекинг + fingerprint** — отправляется как обычная ссылка | Лог + HTML с JS-fingerprint → редирект на `target_url` slug-а |
-| `https://links.example.com/admin/` | Админка | Login → дашборд + управление slug-ами |
+[![Visit log with image requests in blue and link requests in orange for the Amber Bay newsletter](docs/screenshots/visits.png)](docs/screenshots/visits.png)
 
-> **Что на самом деле измеряется.** Пиксель фиксирует *загрузку картинки*, а не гарантированное
-> «открытие человеком». Содержимое могут подгружать прокси и сканеры почты, предпросмотрщики ссылок,
-> антивирусы и фоновый prefetch; кэш клиента способен не повторить запрос. Apple Mail Privacy
-> Protection скачивает изображения в фоне при получении письма и прячет реальный IP за прокси Apple
-> (аналогично Gmail-прокси). Поэтому число запросов ≠ число прочтений, а IP/гео могут принадлежать
-> инфраструктуре, а не получателю. `is_proxy` — эвристика по заголовкам, не доказательство.
+*The [gallery](docs/screenshots/README.md) follows the fictional Amber Bay newsletter. All six screenshots show the real admin interface with sample data.*
 
-## Назначение и контекст
+**What counts as a visit?** Each row represents a request to your server. In the example above, a mail proxy fetched the image at 10:12. Six minutes later, a browser requested `/guide`. Those two rows alone cannot tell you who read the email or clicked the link. Mail clients can cache images, and link previews can trigger requests automatically.
 
-Инструмент для самостоятельного размещения и аналитики собственных рассылок и ссылок.
+## Features
 
-## Стек
+- **Email pixels.** Add a transparent 1×1 GIF to an HTML message. Give each issue a marker such as `issue=may` so you can recognize it in the visit details and Telegram alert.
+- **Short links.** Choose a name or let ip_logger generate one. Keep a private label for the admin panel and alerts. Set a separate title and description for public link previews.
+- **Route inspection.** Check which links depend on a destination before disabling it. Inspecting a route leaves the visit count unchanged. The app rejects loops between local links.
+- **Visit log.** Filter by request type, short name, country, IPv4 or IPv6 address and time range. Open a row to see headers, browser, operating system and local DB-IP estimates for the city and network.
+- **Browser details.** The redirect page can send a JavaScript fingerprint with screen size, time zone, languages, graphics information and automation signals. The link still works with JavaScript disabled.
+- **Telegram alerts.** Receive a summary for each request. A follow-up can include browser details for the same visit. Delivery is best effort.
 
-- **Web:** Apache 2, HTTPS и `mod_rewrite`.
-- **PHP:** 8.4, composer + `geoip2/geoip2`
-- **БД:** MariaDB 11.8 — schema `ip_logger`, пользователь `iplog` (only `ip_logger.*`)
-- **GeoIP:** db-ip.com Lite (`dbip-city.mmdb` + `dbip-asn.mmdb`), обновление 2-го и повторы до 5-го числа каждого месяца
-- **Нотификации:** Telegram (`sendMessage`).
+## Screenshots
 
-Миграции схемы рассчитаны на MariaDB (включая `ADD COLUMN IF NOT EXISTS`);
-совместимость с MySQL не заявлена.
+Select an image to view it at full size. The admin interface is in English.
 
-## Файловая структура
+| **Create a short link** | **Check dependencies** |
+| :---: | :---: |
+| <a href="docs/screenshots/slugs.png"><img src="docs/screenshots/slugs.png" alt="A lighthouse walk with a private newsletter label and public preview text" width="640"></a> | <a href="docs/screenshots/route.png"><img src="docs/screenshots/route.png" alt="Route for the guide showing that may and weekend depend on it" width="640"></a> |
+| **Email image request** | **Link request and fingerprint** |
+| <a href="docs/screenshots/pixel.png"><img src="docs/screenshots/pixel.png" alt="Visit 421 shows the May marker, a proxy warning and the Via header" width="640"></a> | <a href="docs/screenshots/click.png"><img src="docs/screenshots/click.png" alt="Visit 422 shows the guide destination, screen, time zone and browser data" width="640"></a> |
 
-```
-/var/www/ip_logger/                 (production, код принадлежит root, данные GeoIP — www-data)
-├── i.gif                           1×1 transparent GIF89a
-├── favicon.ico                     тот же GIF: браузеры сами просят /favicon.ico, визит не пишется
-├── composer.json                   зависимости для vendor/ (geoip2)
-├── index.php                       роутер: pixel | click
-├── fp.php                          POST-приёмник JS fingerprint
-├── robots.txt                      Disallow: /
-├── .htaccess                       rewrite + защита /inc /vendor /lib /geoip
-├── .iplog_db_pass                  пароль к БД (www-data; политика прав — ниже)
-├── inc/
-│   ├── bootstrap.php               загрузка config + autoload + util
-│   ├── config.php                  токены, креды (www-data; политика прав — ниже)
-│   ├── db.php                      PDO + миграции схемы (db_init_schema)
-│   ├── geo.php                     обёртка над GeoIp2\Database\Reader
-│   ├── notify.php                  TG sendMessage + форматирование
-│   └── util.php                    client_ip, parse_ua, generate_slug, ...
-├── admin/
-│   ├── _common.php                 session-auth + layout
-│   ├── index.php                   список визитов (фильтры: kind/slug/cc/ip/days)
-│   ├── visit.php?id=N              детальная карточка визита + fingerprint
-│   └── slugs.php                   slug → target_url: create / enable-disable / delete (без edit)
-├── geoip/
-│   ├── dbip-city.mmdb              ~125 MB, обновляется cron-ом
-│   └── dbip-asn.mmdb               ~9 MB
-├── lib/
-│   ├── mmdb_update.sh              ежемесячный refresh (db-ip.com)
-│   ├── set_admin.php               задаёт admin user/password в config.php
-│   └── setup.sh                    post-deploy: права + схема БД (+ пароль при первой установке)
-└── vendor/                         composer-зависимости (geoip2, maxmind-db)
-```
+### One newsletter, three requests for the guide
 
-## Cron
+In **slugs**, create `guide` with `https://example.org/bay/guide` as the destination. Use your own domain in place of `go.example.org` in the email.
 
-```
-/etc/cron.d/ip_logger_mmdb
-17 4 2-5 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh --scheduled
-```
-
-Cron устанавливает `setup.sh`. Обновление начинается 2-го числа, с 3-го по 5-е повторяются только
-неудавшиеся обновления за текущий месяц. Месяц фиксируется отдельно для каждой базы после её установки.
-Updater запускается от www-data и использует `flock` для блокировки одновременных запусков. Под этой
-блокировкой он очищает свои временные каталоги старше суток, оставшиеся после прерываний. Файлы
-скачиваются в закрытый временный каталог внутри `geoip/`. Проверка использует `city()` и `asn()` из
-GeoIp2, как и сайт. Замена атомарна для каждой базы. Сбой одной базы сохраняет её текущий файл и
-позволяет обработать вторую. Ручной запуск без `--scheduled` проверяет и обновляет обе базы.
-
-## Схема БД
-
-4 таблицы (см. `inc/db.php` → `db_init_schema()`):
-- `slugs` — slug → target_url (label, enabled, expires_at, visits_count)
-- `visits` — каждый запрос: kind=pixel|click, IP, гео, ASN, парсенный UA, headers JSON
-- `fingerprints` — данные с клиента: canvas/webgl/audio hash, шрифты, screen, tz, headless score
-- `login_fails` — счётчик попыток входа в админку по IP
-
-## Создание slug-а
-
-В админке `slugs.php` или SQL:
-```sql
-INSERT INTO slugs (slug, target_url, label) VALUES ('promo1', 'https://example.com/landing', 'rassylka 03.05');
-```
-Slug 3-32 символа из `[A-Za-z0-9_-]`. Если оставить пустым — генерируется случайный (см. `generate_slug()`).
-Админка отклоняет прямые и косвенные циклы между ссылками своего хоста, включая различия регистра,
-процентное кодирование символов slug, конечный `/` и отключённые или истёкшие ссылки. Проверка и
-сохранение сериализуются между сессиями. Конечные цепочки разрешены, каждый переход учитывается отдельно.
-Защита при открытии также возвращает 409 для ранее созданного цикла; внешние URL по HTTP не обходятся.
-Нажатие на slug в админке показывает публичные тексты, маршрут и место обрыва, прямые и косвенные
-зависимости. Этот просмотр и экран подтверждения отключения или удаления работают по данным `slugs`
-и не создают визитов. Кнопка копирования подтверждает успех или показывает полный адрес для ручного копирования.
-
-Необязательные поля **Public title** (до 120 символов) и **Public description** (до 300) задают публичные
-`title`/`description` и Open Graph. Внутренний `label`, query-маркеры и адрес назначения в метаданные
-не попадают. Без настроек остаётся `Loading…`. Превью не содержит изображения и не скачивает целевую
-страницу; разные slug отдают свои тексты. `noindex,nofollow`, fingerprint и no-JS-переход сохраняются.
-Клиенты чатов могут игнорировать метаданные, следовать редиректу либо кэшировать карточку независимо
-от `Cache-Control`; смена текста не гарантирует обновления уже отправленной карточки. Проверка реальной
-карточки в чате остаётся ручной после деплоя; локально проверены HTML и выполнение перехода.
-Запрос preview-бота тоже является сырым событием, а не доказанным кликом человека.
-
-## Использование
-
-**Email-трекинг (открытие письма):**
 ```html
-<img src="https://links.example.com/i.gif?msg=user42-abc" width="1" height="1" alt="">
-```
-*Маркер в query string различает рассылки. Кодируйте `&`, `;`, `=` и `#` внутри значения маркера как `%26`, `%3B`, `%3D` и `%23`. Gmail и многие современные почтовые клиенты кэшируют картинки через свой прокси — IP получателя не виден, виден IP прокси Google. Outlook/Thunderbird/native mobile — обычно отдают реальный IP.*
-
-**Click-трекинг (клик по ссылке):**
-```
-https://links.example.com/promo1
-```
-*Вставляется в письмо/чат/SMS. При клике открывается HTML, который собирает JS-fingerprint и делает
-переход на `target_url` сразу по готовности сбора. Отдельный совместимый скрипт выполняет переход
-через 1,5 с, если основной скрипт не запустился или завис. На странице есть обычная ссылка на цель.
-При выключенном JavaScript срабатывает `<meta refresh>`. При таймауте сбора (1 с) отправляются уже готовые поля с `to=1`; зависшее audio не
-мешает headless/fonts. После успешного чтения цели ошибка записи визита/счётчика сохраняет редирект
-(при отсутствии ID визита переход начинается сразу без сбора и POST). При отказе начального чтения БД возвращается 503.
-Клиентские 1,5 с отсчитываются после получения HTML и не ограничивают серверные запросы.*
-
-## Безопасность
-
-- `inc/config.php` и файл пароля БД должны быть доступны только доверенным пользователям и процессу PHP.
-- Код закреплён за root; `setup.sh` сохраняет режимы и группы общего дерева, исключая секреты и `geoip/`
-  из смены владельца. Ежемесячный updater запускается от www-data, поэтому запись в GeoIP не даёт прав root.
-- DB пользователь `iplog` имеет права только на `ip_logger.*`
-- `<DirectoryMatch>` блокирует прямой HTTP-доступ к `inc/`, `geoip/`, `vendor/`, `lib/`
-- Админка: bcrypt + session, IP-binding + идл/абсолютный TTL сессии (2 ч / 24 ч), CSRF-токен на
-  всех POST, выход — тоже POST, мутации slug-ов через POST→303→GET. После 5 неудачных входов с IP —
-  блокировка на 15 мин (`login_fails`); снять раньше — `DELETE FROM login_fails`. Смена пароля
-  действующие сессии не отзывает (ограничены только TTL).
-- Перед записью и отправкой в TG приложение маскирует значения чувствительных ключей (`token`, `key`,
-  `secret`, `password` и других), включая `token[]` и percent-encoded `token[value]`. Из аналитической
-  копии цели и обеих копий Referer также удаляются встроенные учётные данные и сложные фрагменты.
-  Обычные якоря вроде `#part` и маркеры рассылки сохраняются. `setup.sh` очищает эти URL и в старых записях.
-  Для перехода используется полный адрес из `slugs`. В карточке визита очищенная цель показана текстом.
-- `robots.txt: Disallow /`
-
-### Принудительный отзыв админ-сессии
-
-Поправка к исторической F14: отдельного сессионного секрета нет; рестарт FPM не удаляет файловые
-сессии и не отзывает cookie. Смена пароля по-прежнему не отзывает сессии автоматически.
-Сначала установить **эффективные настройки FPM этого vhost**, а не PHP CLI:
-`session.save_handler`, `session.save_path` (включая формат `N;MODE;/path`) и имя cookie `IPLOGADM`.
-Для `files` конкретную сессию отзывают удалением только файла `sess_<ID>` с ID из cookie
-ip_logger и в проверенном каталоге (при `N` — в соответствующем подкаталоге). ID и cookie не писать
-в команды, логи или историю. Удаление выполнять при отсутствии параллельного запроса этой сессии;
-затем повторить запрос со старым cookie и убедиться, что показана форма входа.
-Общий каталог PHP-сессий очищать нельзя. Для отзыва всех сессий без известных ID требуется
-отдельный путь хранения ip_logger или версия авторизации — это отдельная ранее отложенная доработка.
-
-## Хранение данных
-
-`visits` и `fingerprints` хранятся бессрочно. В карточке визита можно проверить ID, время и число связанных
-записей, затем подтвердить удаление визита и его fingerprint одной транзакцией. Доставленные сообщения
-Telegram сохраняются. Для пакетной очистки сначала выберите и проверьте конкретные ID. В одной транзакции
-заблокируйте выбранные визиты, удалите связанные данные по `visit_id`, затем удалите сами визиты.
-Пример для двух заранее проверенных ID:
-
-```sql
-START TRANSACTION;
-SELECT id, ts FROM visits WHERE id IN (123, 124) ORDER BY id FOR UPDATE;
-DELETE FROM fingerprints WHERE visit_id IN (123, 124);
-DELETE FROM visits WHERE id IN (123, 124);
-SELECT COUNT(*) FROM fingerprints WHERE visit_id IN (123, 124);
-SELECT COUNT(*) FROM visits WHERE id IN (123, 124);
--- При ожидаемых результатах COMMIT, иначе ROLLBACK.
+<a href="https://go.example.org/guide">Explore Amber Bay</a>
+<img src="https://go.example.org/i.gif?issue=may" width="1" height="1" alt="">
 ```
 
-`visits_count` — накопительный счётчик переходов. Список и счётчики журнала используют один снимок БД.
-`matched` показывает точное число строк по фильтру, `shown` — до 500 последних по времени и ID.
-`total (all)` и `today (all)` относятся ко всей БД. Время в журнале, карточках и уведомлениях, а также
-граница `today` используют `site.tz`. Фильтр IP принимает IPv4 и эквивалентные записи IPv6.
+Select **view** beside `guide`. The filter covers all dates (`days = 0`). Three of the ten requests match. The image loads and requests for the map and tide times stay out of this view.
 
-## TG-нотификации
+[![Filtered visit log with three requests for the guide from the ten entries above](docs/screenshots/filtered.png)](docs/screenshots/filtered.png)
 
-Формат click:
+**matched** counts every result. **shown** includes up to the latest 500. **total (all)** and **today (all)** cover the entire log. Each hop through a chain of tracked links counts separately.
+
+## Privacy and retention
+
+Use ip_logger for your own communications. Explain the tracking to recipients and obtain any required consent. IP addresses, headers and browser fingerprints can contain personal data. Use issue names as markers and keep personal details and credentials out of URLs.
+
+The app masks known sensitive query parameters in the log and alerts. It keeps the full redirect destination in the link table. **Visits and fingerprints have no automatic expiry.** Deleting a visit removes its associated fingerprints in one transaction. The cumulative link counter and messages already delivered to Telegram remain.
+
+## Getting started
+
+The bundled scripts target a **single administrator on Debian**. Review the paths, groups and [host permissions](docs/operations.ru.md#безопасность) before using them on another server.
+
+| Component | Requirements |
+| --- | --- |
+| Web | Apache with HTTPS, `mod_rewrite` and [`.htaccess`](www/.htaccess) enabled |
+| Runtime | PHP 8.4, Composer, the [required extensions](www/composer.json) and POSIX for setup |
+| Database | MariaDB with a dedicated database and user allowed to create and migrate its tables |
+| Host | `/var/www/ip_logger`, `www-data`, group `adm`, cron and logrotate |
+| Services | Local DB-IP Lite City and ASN files, a Telegram bot token and a chat ID |
+
+1. Deploy only the **contents of [`www/`](www/)**, including `.htaccess`, to `/var/www/ip_logger`. Point Apache there. Keep the repository root outside the web server's document root.
+2. On the server, copy [`inc/config.php.example`](www/inc/config.php.example) to `inc/config.php`. Set `site.base`, `site.tz`, the database connection and Telegram settings. The bot can also read `IP_LOGGER_TG_TOKEN` and `IP_LOGGER_TG_CHAT` from the PHP environment.
+3. Put the database password in the file configured by `db.pass_file`. Restrict access to both files and check that `www-data` can read them. Verify that private directories and hidden files are inaccessible over HTTP.
+4. Install the dependencies, initialize the schema and fetch both GeoIP databases on the server.
+
+```bash
+composer install --working-dir=/var/www/ip_logger
+sudo bash /var/www/ip_logger/lib/setup.sh
+sudo runuser -u www-data -- /bin/bash /var/www/ip_logger/lib/mmdb_update.sh
 ```
-🎯 click /promo1 (label)
-📍 RU · Москва · Demo ISP (AS64496)
-📡 192.0.2.18
-🌐 Chrome 120 · Windows 10/11 · ru-RU
-🔗 https://t.me/...
-👆 https://example.com/landing
-🕐 2026-05-03 07:25 MSK
+
+With the default password placeholder, setup saves the initial password in `/etc/ip_logger/admin_pass`. Sign in at `/admin/` over HTTPS. Create a test link and try the [newsletter example](#one-newsletter-three-requests-for-the-guide).
+
+### Development
+
+From the repository root, with PHP, Composer, Node.js, Bash, `timeout` and `openssl` available, run the offline checks after installing dependencies. Use Git Bash on Windows.
+
+```bash
+composer install --working-dir=www
+php tests/smoke.php
 ```
 
-Follow-up при получении fingerprint:
+The suite checks PHP syntax, parsing and redaction, redirect JavaScript, notifications and maintenance scripts. MariaDB, browser redirects and Telegram delivery have [separate checks](docs/operations.ru.md#тесты).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Email["Email image"] --> Router["Apache + PHP"]
+    Link["Short link"] --> Router
+    Router -->|Pixel| GIF["1×1 GIF"]
+    Router -->|Link| Page["Redirect page"]
+    Page --> Target["Destination"]
+    Page -->|Browser data| FP["fp.php"]
+    Router --> Geo["Local DB-IP files"]
+    Router --> DB[("MariaDB")]
+    FP --> DB
+    Admin["Admin panel"] <--> DB
+    Router --> TG["Telegram"]
+    FP --> TG
 ```
-🔬 fp #123
-· 🕒 tz=Europe/Moscow
-· 🖥 1920x1080@1
-· 🎮 NVIDIA GeForce RTX 3060
-```
 
-Доставка best-effort: сбой отправки (как и прочие ошибки приложения — БД, GeoIP) пишется в
-`/var/log/ip_logger/error.log` (каталог и logrotate создаёт `setup.sh`).
+## Documentation
 
-## Первичная установка нового хоста
-
-1. Из корня локального репозитория передайте отслеживаемые файлы `www/` выбранной ревизии.
-   В архив входят `composer.json` и образец конфигурации, локальные секреты игнорируются Git.
-
-   ```bash
-   git archive --format=tar HEAD:www | \
-     ssh admin@server.example.org \
-       'sudo install -d -o root -g root -m 0755 /var/www/ip_logger && sudo tar -xf - --no-same-owner -C /var/www/ip_logger'
-   ```
-
-2. На хосте настройте MariaDB (`ip_logger`, пользователь `iplog` с правами на `ip_logger.*`), PHP 8.4
-   с расширениями из `composer.json` и POSIX, Composer, `curl`, `gzip`, `openssl`, `timeout`, `runuser` и `flock`. Настройки vhost `links.example.com`
-3. Скопируйте `inc/config.php.example` в `inc/config.php`, задайте TG-токен и chat ID (либо используйте
-   `IP_LOGGER_TG_*`). Запишите пароль БД в `.iplog_db_pass`. Оба файла создайте от `www-data` с режимом `600`.
-4. Выполните `composer install --working-dir=/var/www/ip_logger`. Затем запустите
-   `sudo bash /var/www/ip_logger/lib/setup.sh`. Он создаст схему, задания и каталог GeoIP. При действующем
-   placeholder сгенерированный пароль сохраняется в `/etc/ip_logger/admin_pass`.
-5. Запустите `sudo runuser -u www-data -- /bin/bash /var/www/ip_logger/lib/mmdb_update.sh`. Проверьте код
-   выхода и записи `ok city` и `ok asn` в системном журнале с тегом `ip_logger_mmdb`.
-
-Для следующих обновлений используйте команду повторного деплоя из предыдущего раздела.
-
-## Тесты
-
-Быстрый локальный smoke без БД/сети/браузера: `php tests/smoke.php`. Нужны PHP с расширениями из
-`composer.json`, Node.js в PATH, Bash, `timeout` и `openssl` (на Windows Git Bash). Набор проверяет php -l всех файлов
-`www/`, контракты `parse_ua`/`tg_escape`/`redact_query`/`client_ip`, лимит длины TG-сообщения, компиляцию
-и исполнение генерируемого клик-JS в Node VM с детерминированными таймерами,
-регрессии fingerprint/query/Referer/циклов/preview/NULL и GeoIP/setup). Перед первым запуском:
-`composer install --working-dir=www` — нужен настоящий MMDB Reader; сами тесты работают без сети.
-Отдельные проверки: `php -d max_execution_time=30 tests/regressions.php` и
-`/bin/bash tests/maintenance.sh` (Windows: Git Bash; Debian: `/bin/bash`). У updater и setup отдельные лимиты по 30 с.
-Запускать перед деплоем. MariaDB, браузерный редирект и реальная доставка TG — ручные integration-проверки.
-MariaDB: `php -d max_execution_time=30 tests/integration.php` на Windows/Debian с отдельным локальным
-сервером `127.0.0.1:33999` (root без пароля только в изолированном экземпляре). Проверка создаёт и удаляет
-свою случайную БД `iplog_test_*`. Набор проверяет миграции, параллельное создание ссылок, зависимости,
-фильтры журнала, границы дня, fingerprint и транзакционное удаление визита.
-
-## Что НЕ в git
-
-`vendor/`, `geoip/`, `inc/config.php` (содержит хеш пароля), `.iplog_db_pass`, `composer.lock` — см. `www/.gitignore`.
+| Resource | Contents |
+| --- | --- |
+| [Русское описание](README.ru.md) | Full overview in Russian |
+| [Screenshot gallery](docs/screenshots/README.md) | Six screens from the sample newsletter, with English and Russian captions |
+| [Administrator guide (Russian)](docs/operations.ru.md) | Installation, updates, access, retention and troubleshooting |
+| [Configuration example](www/inc/config.php.example) | Database, Telegram, time zone and trusted proxy settings |
+| [Database schema](www/inc/db.php) | Links, visits, browser fingerprints and login attempt counters |
