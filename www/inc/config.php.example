@@ -1,0 +1,51 @@
+<?php
+declare(strict_types=1);
+
+// Copy to inc/config.php on the production host and fill in real values.
+// inc/config.php is gitignored.
+
+return [
+    'db' => [
+        'host' => '127.0.0.1',
+        'name' => 'ip_logger',
+        'user' => 'iplog',
+        // Keep the DB password outside the document root.
+        'pass_file' => '/etc/ip_logger-db.pass',
+    ],
+    'tg' => [
+        // Notifications are enabled when both values are set.
+        'token'   => getenv('IP_LOGGER_TG_TOKEN') ?: '',
+        'chat_id' => getenv('IP_LOGGER_TG_CHAT') ?: '',
+    ],
+    'geo' => [
+        'city' => __DIR__ . '/../geoip/dbip-city.mmdb',
+        'asn'  => __DIR__ . '/../geoip/dbip-asn.mmdb',
+    ],
+    'admin' => [
+        'user' => 'admin',
+        // Generate with: php -r 'echo password_hash("your-password", PASSWORD_BCRYPT);'
+        // Never commit a real hash to git — replace on first deploy.
+        'pass_hash' => '<bcrypt-hash>',
+    ],
+    'site' => [
+        'base' => 'https://links.example.com',
+        'tz'   => 'UTC',
+    ],
+    // Reverse proxies whose forwarded IP headers (X-Forwarded-For /
+    // CF-Connecting-IP) client_ip() is allowed to trust. For any peer NOT in
+    // this list, REMOTE_ADDR is used as-is (prevents IP spoofing). A listed
+    // proxy must APPEND the client IP to X-Forwarded-For (Apache mod_proxy and
+    // Cloudflare do; nginx needs `proxy_set_header X-Forwarded-For
+    // $proxy_add_x_forwarded_for`). X-Real-IP is ignored.
+    //
+    // Leave empty for direct connections. If you use a reverse proxy,
+    // list only the CIDRs of the proxy addresses that connect to Apache.
+    'trusted_proxies' => [],
+    // Trust the CF-Connecting-IP header for the real client IP. Enable ONLY when
+    // the site is actually fronted by Cloudflare AND Cloudflare's ranges are in
+    // trusted_proxies; otherwise a client reaching another trusted proxy could
+    // spoof it. Default false.
+    'trust_cf_header' => false,
+];
+// NOTE: there is no automatic data retention/cleanup. visits and fingerprints
+// are kept indefinitely (see README → "Данные и конфиденциальность").
