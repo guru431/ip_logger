@@ -124,3 +124,7 @@ flowchart LR
 | [Administrator guide (Russian)](docs/operations.ru.md) | Installation, updates, access, retention and troubleshooting |
 | [Configuration example](www/inc/config.php.example) | Database, Telegram, time zone and trusted proxy settings |
 | [Database schema](www/inc/db.php) | Links, visits, browser fingerprints and login attempt counters |
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
