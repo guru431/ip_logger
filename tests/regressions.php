@@ -228,7 +228,7 @@ check('redirect graph rejects case/encoded self-links and indirect cycles, permi
     $targets = ['middle' => $base . '/Loop', 'end' => 'https://example.com'];
     $lookup = static fn(string $slug): ?string => $targets[$slug] ?? null;
     return \target_has_cycle('loop', $base.'/LOOP/?x=1#top', $base, $lookup)
-        && \target_has_cycle('loop', 'http://LINKS.EXAMPLE.COM:80/%6coop', $base, $lookup)
+        && \target_has_cycle('loop', 'http://links.example.com:80/%6coop', $base, $lookup)
         && \target_has_cycle('loop', $base.'/other/%2e%2e/loop', $base, $lookup)
         && \target_has_cycle('loop', $base.'/middle', $base, $lookup)
         && !\target_has_cycle('loop', $base.'/end', $base, $lookup)

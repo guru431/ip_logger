@@ -15,7 +15,7 @@ tmp_parent=${TMPDIR:-/tmp}
 if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then tmp_parent=$(cygpath -u "$tmp_parent"); fi
 fixture=$(mktemp -d "$tmp_parent/iplog-maintenance.XXXXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
-mkdir "$fixture/geoip" "$fixture/bin"
+mkdir "$fixture/geoip" "$fixture/bin" "$fixture/lib"
 export IPLOG_TEST_GEO="$fixture/geoip" IPLOG_TEST_CANARY="$fixture/canary"
 export IPLOG_TEST_PAYLOAD="$fixture/payload" IPLOG_TEST_LOG="$fixture/log"
 export IPLOG_TEST_MODE=ok
@@ -44,13 +44,12 @@ export PATH="$fixture/bin:$PATH"
 
 case "$mode" in
 --updater)
-# Substitute only the fixed deployment path, leaving the production body intact.
+# Run under a fixture root, using the real MaxMind reader from the checkout.
 script=$(< "${1:-$project/www/lib/mmdb_update.sh}")
-script=${script/'GEO_DIR="/var/www/ip_logger/geoip"'/'GEO_DIR="$IPLOG_TEST_GEO"'}
-validator_line='VALIDATOR="$(dirname "$(realpath "$0")")/check_mmdb.php"'
+validator_line='VALIDATOR="$LIB_DIR/check_mmdb.php"'
 script=${script/"$validator_line"/"VALIDATOR=\"$project/www/lib/check_mmdb.php\""}
-printf '%s\n' "$script" > "$fixture/updater.sh"
-export IPLOG_TEST_SCRIPT="$fixture/updater.sh"
+printf '%s\n' "$script" > "$fixture/lib/mmdb_update.sh"
+export IPLOG_TEST_SCRIPT="$fixture/lib/mmdb_update.sh"
 printf 'MaxMind.com' > "$IPLOG_TEST_PAYLOAD"
 head -c 100000 /dev/zero >> "$IPLOG_TEST_PAYLOAD"
 export IPLOG_TEST_FIXTURES="$project/tests/fixtures"
@@ -211,6 +210,7 @@ printf '  ok   updater refuses privileged execution\n'
 --setup)
 # Replay setup without privileges, DB access, or writes to actual /etc paths.
 site="$fixture/site with space"
+setup="$site/lib/setup.sh"
 mkdir -p "$site/lib" "$site/inc" "$fixture/etc/cron.d" "$fixture/etc/logrotate.d"
 cat > "$site/inc/config.php" <<'EOF'
 <?php
@@ -260,29 +260,29 @@ chmod() { printf '%s\n' "$*" >> "$IPLOG_TEST_LOG"; }
 export -f install sudo runuser php chmod
 export IPLOG_TEST_SITE="$site" IPLOG_TEST_ETC="$fixture/etc" IPLOG_TEST_LOG_DIR="$fixture/logs" IPLOG_TEST_REAL_PHP="$real_php"
 script=$(< "$project/www/lib/setup.sh")
-script=${script/'ROOT=/var/www/ip_logger'/'ROOT="$IPLOG_TEST_SITE"'}
 script=${script/'ETC=/etc'/'ETC="$IPLOG_TEST_ETC"'}
 script=${script/'LOG_DIR=/var/log/ip_logger'/'LOG_DIR="$IPLOG_TEST_LOG_DIR"'}
-printf '%s\n' "$script" > "$fixture/setup.sh"
+printf '%s\n' "$script" > "$setup"
 : > "$IPLOG_TEST_LOG"
-bash "$fixture/setup.sh" > /dev/null
+bash "$setup" > /dev/null
 grep -qx 'schema init as www-data' "$IPLOG_TEST_LOG"
 printf '  ok   setup initializes schema as www-data without sudo\n'
-grep -Fqx '17 4 2-5 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh --scheduled' "$fixture/etc/cron.d/ip_logger_mmdb"
+grep -Fqx "17 4 2-5 * * www-data /bin/bash '$site/lib/mmdb_update.sh' --scheduled" "$fixture/etc/cron.d/ip_logger_mmdb"
+grep -Fqx "install -d -o www-data -g www-data -m 750 $site/geoip" "$IPLOG_TEST_LOG"
 grep -q -- "-h root .*$site/lib/mmdb_update.sh" "$IPLOG_TEST_LOG"
 if grep -E "(www-data.*$site/lib|^[0-9]{3} .*$site)" "$IPLOG_TEST_LOG"; then
-    printf 'FAIL: setup made web code writable or changed application file modes\n' >&2
+    printf 'FAIL: setup made web code writable or changed shared-tree modes\n' >&2
     exit 1
 fi
 grep -q 'db password fixture' "$site/.iplog_db_pass"
 grep -q installed "$site/inc/config.php"
 [ ! -e "$fixture/etc/ip_logger/admin_pass" ]
 if grep -qx 'admin password set' "$IPLOG_TEST_LOG"; then exit 1; fi
-printf '  ok   setup installs an unprivileged cron and preserves secrets and application file modes\n'
+printf '  ok   setup installs an unprivileged cron and preserves secrets/shared modes\n'
 
 printf 'working cron\n' > "$fixture/etc/cron.d/ip_logger_mmdb"
 printf 'working logrotate\n' > "$fixture/etc/logrotate.d/ip_logger"
-if IPLOG_TEST_FAIL_JOB=1 bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1; then
+if IPLOG_TEST_FAIL_JOB=1 bash "$setup" > "$fixture/setup-output" 2>&1; then
     printf '%s\n' 'FAIL: setup accepted the second job publication failure' >&2
     cat "$fixture/setup-output" "$IPLOG_TEST_LOG" >&2
     exit 1
@@ -295,7 +295,7 @@ printf '  ok   publication failure restores existing cron and logrotate files\n'
 rm "$fixture/etc/cron.d/ip_logger_mmdb" "$fixture/etc/logrotate.d/ip_logger"
 mv "$site/inc/config.php" "$site/inc/config.saved"
 : > "$IPLOG_TEST_LOG"
-if bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1; then
+if bash "$setup" > "$fixture/setup-output" 2>&1; then
     printf 'FAIL: setup accepted a missing config\n' >&2
     exit 1
 fi
@@ -309,9 +309,9 @@ for failure in schema admin; do
     : > "$IPLOG_TEST_LOG"
     result=0
     if [ "$failure" = schema ]; then
-        IPLOG_TEST_SCHEMA_FAIL=1 bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1 || result=$?
+        IPLOG_TEST_SCHEMA_FAIL=1 bash "$setup" > "$fixture/setup-output" 2>&1 || result=$?
     else
-        ADMIN_PASS=fixture-pass IPLOG_TEST_ADMIN_FAIL=1 bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1 || result=$?
+        ADMIN_PASS=fixture-pass IPLOG_TEST_ADMIN_FAIL=1 bash "$setup" > "$fixture/setup-output" 2>&1 || result=$?
     fi
     [ "$result" -ne 0 ]
     [ ! -e "$fixture/etc/cron.d/ip_logger_mmdb" ]
@@ -320,7 +320,7 @@ for failure in schema admin; do
 done
 
 # First install saves the generated password privately before applying its hash.
-ADMIN_PASS=fixture-pass bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1
+ADMIN_PASS=fixture-pass bash "$setup" > "$fixture/setup-output" 2>&1
 "$real_php" -r '$c = require $argv[1]; exit(!($c["admin"]["user"] === "owner" && password_verify("fixture-pass", $c["admin"]["pass_hash"]) && $c["metadata"]["pass_hash"] === "unrelated"));' "$site/inc/config.php"
 grep -Fq "// 'pass_hash' => '<bcrypt-hash>'" "$site/inc/config.php"
 IPLOG_ADMIN_PASS=fixture-new "$real_php" "$site/lib/set_admin.php" -- "O'Brien" > "$fixture/setup-output" 2>&1
@@ -333,7 +333,7 @@ printf '  ok   active admin credentials change, commented values stay intact, an
 
 printf "<?php return ['admin' => ['user' => 'owner', 'pass_hash' => '<bcrypt-hash>']];\n" > "$site/inc/config.php"
 : > "$IPLOG_TEST_LOG"
-bash "$fixture/setup.sh" > "$fixture/setup-output" 2>&1
+bash "$setup" > "$fixture/setup-output" 2>&1
 grep -qx "install -d -o root -g root -m 700 $fixture/etc/ip_logger" "$IPLOG_TEST_LOG"
 [ -s "$fixture/etc/ip_logger/admin_pass" ]
 "$real_php" -r '$c = require $argv[1]; exit(!password_verify(trim(file_get_contents($argv[2])), $c["admin"]["pass_hash"]));' \

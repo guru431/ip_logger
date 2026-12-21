@@ -2,8 +2,9 @@
 # Refresh dbip mmdb files as www-data, never as root.
 set -euo pipefail
 
-GEO_DIR="/var/www/ip_logger/geoip"
-VALIDATOR="$(dirname "$(realpath "$0")")/check_mmdb.php"
+LIB_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+GEO_DIR="${LIB_DIR%/*}/geoip"
+VALIDATOR="$LIB_DIR/check_mmdb.php"
 LOG_TAG="ip_logger_mmdb"
 mode=${1:-manual}
 if [ "$#" -gt 1 ] || { [ "$mode" != manual ] && [ "$mode" != --scheduled ]; }; then

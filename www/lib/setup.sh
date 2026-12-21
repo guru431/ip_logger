@@ -5,13 +5,21 @@
 # after a code deploy keeps the current password. Idempotent.
 set -euo pipefail
 
-ROOT=/var/www/ip_logger
+ROOT=$(dirname -- "$(dirname -- "$(realpath -- "$0")")")
 ETC=/etc
 LOG_DIR=/var/log/ip_logger
 ADMIN_PASS=${ADMIN_PASS:-}
 admin_args=()
 if [ -n "${ADMIN_USER:-}" ]; then admin_args+=(-- "$ADMIN_USER"); fi
 GENERATED=
+
+updater="$ROOT/lib/mmdb_update.sh"
+if [[ "$updater" == *$'\n'* || "$updater" == *$'\r'* ]]; then
+    printf '%s\n' 'The application path must fit on one cron line.' >&2
+    exit 1
+fi
+cron_updater=${updater//\'/\'\\\'\'}
+cron_updater=${cron_updater//%/\\%}
 
 if [ ! -r "$ROOT/inc/config.php" ]; then
     printf 'Missing or unreadable config: %s/inc/config.php\n' "$ROOT" >&2
@@ -22,15 +30,19 @@ install -d -o root -g root -m 700 "$ETC/ip_logger"
 exec 9< "$ETC/ip_logger"
 flock -x -w 30 9
 
-# Keep the application code root-owned and preserve its modes and groups.
-# Leave secrets and the writable GeoIP data out of the ownership change.
+# Code deployed by root must not be handed back to the web account. Preserve
+# modes and groups, and leave secrets and the GeoIP data untouched.
 find "$ROOT" \( -path "$ROOT/geoip" -o -path "$ROOT/inc/config.php" -o -path "$ROOT/.iplog_db_pass" \) \
     -prune -o -exec chown -h root {} +
 if [ -L "$ROOT/geoip" ]; then
     printf '%s\n' 'Refusing a symlink for the writable GeoIP directory.' >&2
     exit 1
 fi
-install -d -o www-data -g www-data -m 750 "$ROOT/geoip"
+if [ -d "$ROOT/geoip" ]; then
+    chown -h www-data "$ROOT/geoip"
+else
+    install -d -o www-data -g www-data -m 750 "$ROOT/geoip"
+fi
 
 # Bootstrap needs a writable error log even when schema initialization fails.
 install -d -o www-data -g adm -m 750 "$LOG_DIR"
@@ -100,10 +112,8 @@ for dest in "${destinations[@]}"; do
     stages+=("$stage")
     if [ -f "$dest" ]; then cp -p -- "$dest" "$stage/previous"; fi
 done
-cat > "${stages[0]}/new" <<'EOF'
-# Refresh on the 2nd and retry missing monthly databases on days 3–5.
-17 4 2-5 * * www-data /bin/bash /var/www/ip_logger/lib/mmdb_update.sh --scheduled
-EOF
+printf '%s\n' '# Refresh on the 2nd and retry missing monthly databases on days 3–5.' \
+    "17 4 2-5 * * www-data /bin/bash '$cron_updater' --scheduled" > "${stages[0]}/new"
 
 # PHP error log (inc/bootstrap.php). Outside /var/log/apache2, where www-data
 # cannot create files; `su` is required by logrotate for a non-root-owned dir.

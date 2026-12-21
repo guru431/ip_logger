@@ -8,7 +8,7 @@ $path = trim($request_path, '/');
 $qs = $_SERVER['QUERY_STRING'] ?? '';
 
 // Root and *.{gif,png,jpg,webp} → pixel mode.
-// A request to the root also serves the tracking pixel.
+// Root is supported so <img src="https://links.example.com/?msg=..."> works without /i.gif suffix.
 if ($path === '' || $path === 'index.php' || preg_match('~\.(gif|png|jpe?g|webp)$~i', $path)) {
     handle_pixel($path, $qs);
     exit;
