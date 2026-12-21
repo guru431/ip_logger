@@ -1,8 +1,8 @@
 <?php
 // Fast local smoke test for ip_logger. No DB, no network, no browser — those
-// belong to manual integration checks (see README.md → "Тесты"). Run:
+// belong to manual integration checks (see docs/operations.ru.md#тесты). Run:
 //   php tests/smoke.php
-// Exits non-zero on the first failure. Lives in the repo root, NOT in www/, so
+// Exits non-zero if any check fails. Lives under tests/, outside www/, so
 // it is never deployed to the web root.
 declare(strict_types=1);
 
@@ -41,7 +41,7 @@ if ($missing) {
     exit(1);
 }
 
-// 1) php -l every tracked PHP file (would catch a syntax regression on deploy).
+// 1) php -l the PHP files under www/, excluding vendor/.
 echo "[1] php -l\n";
 $phpFiles = [];
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($www, FilesystemIterator::SKIP_DOTS));

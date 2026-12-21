@@ -48,4 +48,4 @@ return [
     'trust_cf_header' => false,
 ];
 // NOTE: there is no automatic data retention/cleanup. visits and fingerprints
-// are kept indefinitely (see README → "Данные и конфиденциальность").
+// are kept indefinitely (see docs/operations.ru.md#хранение-данных in the repository).
