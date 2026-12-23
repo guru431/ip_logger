@@ -29,8 +29,8 @@ $missing = [];
 if ($nodeStatus !== 0) $missing[] = 'Node.js in PATH';
 if (!is_file($bash)) $missing[] = $bash;
 else {
-    [, $unavailable] = run([$bash, '-c', 'for tool in timeout openssl; do command -v "$tool" >/dev/null || printf "%s\n" "$tool"; done']);
-    if ($unavailable !== '') $missing[] = 'Bash tools ' . str_replace("\n", ', ', $unavailable);
+    [$bashStatus, $bashOutput] = run([$bash, '-c', 'hash timeout openssl']);
+    if ($bashStatus !== 0) $missing[] = 'Bash tools timeout and openssl' . ($bashOutput === '' ? '' : "\n" . $bashOutput);
 }
 if (!is_file($www . '/vendor/autoload.php')) $missing[] = 'Composer dependencies (composer install --working-dir=www)';
 foreach (['curl', 'mbstring', 'pdo_mysql', 'session', 'tokenizer'] as $extension) {
