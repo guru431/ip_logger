@@ -1,11 +1,25 @@
 <?php
 // Offline regressions for untrusted fingerprint/query input and legacy visits.
 declare(strict_types=1);
-namespace IpLoggerRegression;
 ob_start();
 
 require_once dirname(__DIR__) . '/www/inc/util.php';
-require_once dirname(__DIR__) . '/www/inc/notify.php';
+if (($argv[1] ?? '') === '--login') {
+    function tg_send(string $message): bool {
+        $GLOBALS['login_notifications'][] = $message;
+        return true;
+    }
+} else {
+    require_once dirname(__DIR__) . '/www/inc/notify.php';
+}
+require_once dirname(__DIR__) . '/www/inc/db.php';
+require_once dirname(__DIR__) . '/www/inc/admin.php';
+require_once dirname(__DIR__) . '/www/inc/public.php';
+require_once dirname(__DIR__) . '/www/inc/fingerprint.php';
+require_once dirname(__DIR__) . '/www/inc/slug_form.php';
+require_once dirname(__DIR__) . '/www/inc/geo.php';
+require_once dirname(__DIR__) . '/www/vendor/autoload.php';
+function db(): PDO { return $GLOBALS['regression_pdo']; }
 
 // Exercise the production writer with a recording PDO, without a MySQL server.
 class RecordingStatement extends \PDOStatement {
@@ -17,7 +31,7 @@ class RecordingStatement extends \PDOStatement {
         }
         if ($this->pdo->failWrite && str_starts_with($this->sql, 'INSERT')) {
             $error = new \PDOException('private payload must not enter logs');
-            $error->errorInfo = ['HY000', 1234, 'private payload'];
+            $error->errorInfo = ['HY000', $this->pdo->mode === 'duplicate' ? 1062 : 1234, 'private payload'];
             throw $error;
         }
         $this->pdo->writes[] = [$this->sql, $params];
@@ -25,11 +39,18 @@ class RecordingStatement extends \PDOStatement {
     }
     public function fetch(int $mode = \PDO::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT, int $cursorOffset = 0): mixed {
         if ($this->pdo->mode === 'missing') return false;
-        if (str_contains($this->sql, 'SELECT * FROM fingerprints')) return ['cpu_cores' => 8];
+        if (str_contains($this->sql, 'FROM slugs')) {
+            if ($this->pdo->mode === 'unsafe') return ['target_url'=>'javascript:alert(1)', 'slug'=>'test'];
+            throw new PDOException('private lookup failure');
+        }
+        if (str_contains($this->sql, 'SELECT * FROM fingerprints')) return ['cpu_cores' => 8, 'visit_id'=>7];
         return ['id' => 7, 'age' => 1, 'fingerprint_id' => null];
     }
-    public function fetchColumn(int $column = 0): mixed { return str_contains($this->sql, 'GET_LOCK') ? 1 : null; }
-    public function rowCount(): int { return 1; }
+    public function fetchColumn(int $column = 0): mixed {
+        if (str_contains($this->sql,'SELECT n FROM login_fails')) return $this->pdo->mode === 'threshold' ? LOGIN_MAX_FAILS : 1;
+        return str_contains($this->sql, 'GET_LOCK') ? 1 : null;
+    }
+    public function rowCount(): int { return in_array($this->pdo->mode, ['unlinked','blocked'], true) ? 0 : 1; }
 }
 class RecordingPDO extends \PDO {
     public array $writes = [];
@@ -50,32 +71,40 @@ class RecordingPDO extends \PDO {
     public function rollBack(): bool { $this->transaction = false; return true; }
     public function inTransaction(): bool { return $this->transaction; }
 }
-function db(): \PDO { return $GLOBALS['regression_pdo']; }
-if (($argv[1] ?? '') !== '--login') {
-    function admin_auth_or_login(): void {}
-    function csrf_verify(): bool { return true; }
-}
-function find_slug(string $slug): ?array { throw new \PDOException('private lookup failure'); }
-function slug_has_cycle(string $slug, string $target): bool { return false; }
-function tg_send(string $message): bool { throw new \RuntimeException('private payload must not enter logs'); }
-$src = (string)file_get_contents(dirname(__DIR__) . '/www/inc/db.php');
-eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function attach_fingerprint(')));
-eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function create_slug('),
-    strpos($src, 'function change_slug(') - strpos($src, 'function create_slug(')));
-
 // Run the real login flow and session storage in a child, since it redirects/exits.
 if (($argv[1] ?? '') === '--login') {
     $GLOBALS['regression_pdo'] = new RecordingPDO();
-    $GLOBALS['CFG'] = ['admin' => ['user' => 'admin', 'pass_hash' => password_hash('fixture-pass', PASSWORD_BCRYPT)]];
+    $GLOBALS['CFG'] = ['admin' => ['user' => 'admin', 'pass_hash' => password_hash('fixture-pass', PASSWORD_BCRYPT, ['cost'=>4])],
+        'tg'=>['token'=>'','chat_id'=>''], 'geo'=>['city'=>__DIR__.'/fixtures/city.mmdb', 'asn'=>__DIR__.'/fixtures/asn.mmdb']];
     $_SERVER['REMOTE_ADDR'] = '203.0.113.7';
     $_SERVER['REQUEST_METHOD'] = 'POST';
-    $admin = (string)file_get_contents(dirname(__DIR__) . '/www/admin/_common.php');
-    $admin = str_replace(["require __DIR__ . '/../inc/bootstrap.php';", '<?php', 'declare(strict_types=1);'], '', $admin);
-    eval('namespace IpLoggerRegression; ' . $admin);
+    start_admin_session();
     $before = csrf_token();
     $sessionBefore = session_id();
     $mode = $argv[2] ?? 'success';
-    $_POST = ['login' => '1', 'user' => 'admin', 'pass' => $mode === 'bad-password' ? 'wrong' : 'fixture-pass',
+    $GLOBALS['regression_pdo']->mode = $mode;
+    $now = 1800000000;
+    if (in_array($mode, ['other-ip','logout','wrong-logout','expired','idle','valid'], true)) {
+        $_SESSION['admin'] = ['user'=>'admin', 'ip'=>'203.0.113.7', 'ts'=>$now - ($mode === 'expired' ? SESSION_ABS_TTL+1 : 7201),
+            'seen'=>$mode === 'idle' ? $now - SESSION_IDLE_TTL - 1 : $now];
+        if ($mode === 'other-ip') $_SERVER['REMOTE_ADDR'] = '203.0.113.88';
+        $_POST = in_array($mode, ['logout','wrong-logout','other-ip'], true)
+            ? ['logout'=>1, 'csrf'=>$mode === 'wrong-logout' ? 'wrong' : $before] : [];
+        register_shutdown_function(static function () use ($before, $sessionBefore): void {
+            ob_clean();
+            echo json_encode([isset($_SESSION['admin']), ($_SESSION['csrf'] ?? '') === $before,
+                session_id() !== $sessionBefore]);
+            if (session_status() === PHP_SESSION_ACTIVE) session_destroy();
+            if ($sessionBefore !== session_id()) {
+                $saved = session_save_path() . '/sess_' . $sessionBefore;
+                if (is_file($saved)) unlink($saved);
+            }
+        });
+        admin_auth_or_login($now);
+        exit;
+    }
+    $_SERVER['HTTP_USER_AGENT'] = 'Test <agent>';
+    $_POST = ['login' => '1', 'user' => 'admin', 'pass' => in_array($mode, ['bad-password','threshold'], true) ? 'wrong' : 'fixture-pass',
         'csrf' => $mode === 'bad-csrf' ? 'wrong' : $before];
     register_shutdown_function(function () use ($before, $sessionBefore): void {
         $after = csrf_token();
@@ -85,33 +114,13 @@ if (($argv[1] ?? '') === '--login') {
         ob_clean();
         $result = ['authenticated' => isset($_SESSION['admin']), 'rotated' => $after !== $before,
             'sessionRotated' => session_id() !== $sessionBefore, 'oldAccepted' => $oldAccepted,
-            'newAccepted' => csrf_verify()];
-        session_destroy();
+            'newAccepted' => csrf_verify(), 'status'=>http_response_code() ?: 200,
+            'alerts'=>$GLOBALS['login_notifications'] ?? []];
+        if (session_status() === PHP_SESSION_ACTIVE) session_destroy();
+        else unlink(session_save_path() . '/sess_' . session_id());
         echo json_encode($result);
     });
-    admin_auth_or_login();
-    exit;
-}
-
-// Replay the actual endpoint in a child; replace bootstrap and input transport.
-if (in_array($argv[1] ?? '', ['--endpoint', '--slug-error'], true)) {
-    $GLOBALS['regression_pdo'] = new RecordingPDO();
-    $GLOBALS['regression_pdo']->mode = $argv[2] ?? 'write';
-    $GLOBALS['regression_pdo']->failWrite = $GLOBALS['regression_pdo']->mode === 'write';
-    $GLOBALS['CFG']['db']['name'] = 'iplog_fixture';
-    register_shutdown_function(function (): void {
-        echo '\nSTATUS=' . (http_response_code() ?: 200);
-        if ($GLOBALS['regression_pdo']->mode === 'missing') echo ' WRITES=' . count($GLOBALS['regression_pdo']->writes);
-    });
-    $slug_error = $argv[1] === '--slug-error';
-    $endpoint = (string)file_get_contents(dirname(__DIR__) . ($slug_error ? '/www/admin/slugs.php' : '/www/fp.php'));
-    $endpoint = str_replace("require __DIR__ . '/inc/bootstrap.php';", '', $endpoint);
-    $endpoint = str_replace("require __DIR__ . '/_common.php';", '', $endpoint);
-    $endpoint = str_replace("file_get_contents('php://input')", "getenv('IPLOG_TEST_BODY')", $endpoint);
-    $_SERVER['REQUEST_METHOD'] = 'POST';
-    $_POST = ['action'=>'create','slug'=>'test','url'=>'https://target.example'];
-    $endpoint = str_replace(['<?php', 'declare(strict_types=1);'], '', $endpoint);
-    eval('namespace IpLoggerRegression; ' . $endpoint);
+    admin_auth_or_login($now);
     exit;
 }
 
@@ -131,19 +140,37 @@ set_error_handler(function (int $level, string $message, string $file, int $line
 });
 
 check('login rotates session and CSRF only after valid credentials and CSRF', function (): bool {
-    foreach (['success', 'bad-password', 'bad-csrf'] as $mode) {
+    foreach (['success'=>303, 'bad-password'=>200, 'bad-csrf'=>400, 'threshold'=>200, 'blocked'=>429] as $mode=>$status) {
         $cmd = escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 -d session.save_path='
             . escapeshellarg(sys_get_temp_dir()) . ' ' . escapeshellarg(__FILE__) . ' --login ' . $mode;
         exec($cmd . ' 2>&1', $out, $rc);
         $result = json_decode(implode('', $out), true);
         $out = [];
         $success = $mode === 'success';
+        $event = match ($mode) { 'success'=>'Admin sign-in', 'threshold'=>'Admin sign-in blocked for 15 minutes', default=>null };
         if ($rc !== 0 || $result !== ['authenticated' => $success, 'rotated' => $success,
-            'sessionRotated' => $success, 'oldAccepted' => !$success, 'newAccepted' => true]) return false;
+            'sessionRotated' => $success, 'oldAccepted' => !$success, 'newAccepted' => true, 'status'=>$status,
+            'alerts'=>$event ? ["<b>$event</b>\n203.0.113.7\nTest &lt;agent&gt;"] : []]) return false;
     }
     return true;
 });
 
+check('session enforces both TTLs, IP isolation and CSRF on logout', function (): bool {
+    foreach (['valid'=>[true,true,false], 'idle'=>[false,false,false], 'expired'=>[false,false,false],
+        'other-ip'=>[false,false,true], 'wrong-logout'=>[true,true,false], 'logout'=>[false,false,true]] as $mode=>$expected) {
+        $cmd = escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 -d session.save_path='
+            . escapeshellarg(sys_get_temp_dir()) . ' ' . escapeshellarg(__FILE__) . ' --login ' . $mode;
+        $out = [];
+        exec($cmd . ' 2>&1', $out, $rc);
+        if ($rc !== 0 || json_decode(implode('', $out), true) !== $expected) {
+            throw new RuntimeException($mode . ': ' . implode('', $out));
+        }
+    }
+    foreach (["/\t/evil", '/admin/../path', '//external.test', '/admin/?x=1' . "\n", [], '/public'] as $bad) {
+        if (admin_next($bad) !== '/admin/') return false;
+    }
+    return admin_next('/admin/visit.php?id=2') === '/admin/visit.php?id=2';
+});
 check('fingerprint ignores nested list values and preserves valid fields', function (): bool {
     $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
     $id = attach_fingerprint(7, [
@@ -191,8 +218,6 @@ check('fingerprint preserves measured zero, signed timezone offsets, and upper c
         && $row['touch_points'] === 0 && $row['color_depth'] === 24 && $row['timezone_offset'] === -180
         && $row['cpu_cores'] === 2147483647 && $row['headless_score'] === 127;
 });
-$admin_src = (string)file_get_contents(dirname(__DIR__) . '/www/admin/_common.php');
-eval('namespace IpLoggerRegression; ' . substr($admin_src, strpos($admin_src, 'function flag_emoji(')));
 check('flag emoji accepts ASCII country letters and rejects malformed codes', function (): bool {
     foreach ([null, '', 'R', 'RUS', '01', 'R1', '!?', "R\n", 'é'] as $cc) {
         if (flag_emoji($cc) !== '') return false;
@@ -249,37 +274,49 @@ check('fingerprint rejects non-finite JSON before a write; numeric strings norma
     $row = array_combine(explode(',', $match[1]), $values);
     return $row['memory_gb'] === null && $row['cpu_cores'] === null && is_string($row['raw_json']);
 });
-check('endpoint rejects exponent overflow with 400 and logs write errors without private payload', function (): bool {
+check('endpoint rejects method, oversized, malformed and non-finite bodies before any write', function (): bool {
+    $unread = static function (): never { throw new RuntimeException('unexpected read'); };
+    if (receive_fingerprint('GET', 1, $unread)[0] !== 405 || receive_fingerprint('POST', 65537, $unread)[0] !== 413
+        || receive_fingerprint('POST', 0, fn($n)=>str_repeat('x', $n))[0] !== 413) return false;
+    foreach (['', '{}', '[]', '{"v":7,"fp":{"mem":1e400}}', '{"v":[],"fp":[1]}', '{"v":true,"fp":[1]}',
+        '{"v":0,"fp":[1]}', '{"v":1,"fp":"string"}', '{"v":1,"fp":{}}'] as $raw) {
+        if (receive_fingerprint('POST', strlen($raw), fn()=>$raw)[0] !== 400) return false;
+    }
+    return true;
+});
+check('database errors roll back, keep private payloads out of logs and identify duplicates', function (): bool {
     $log = tempnam(sys_get_temp_dir(), 'iplog_error_');
+    $old = ini_set('error_log', $log);
     try {
-        putenv('IPLOG_TEST_BODY={"v":7,"fp":{"mem":1e400}}');
-        $cmd = escapeshellarg(PHP_BINARY) . ' -d max_execution_time=30 -d error_log=' . escapeshellarg($log)
-            . ' ' . escapeshellarg(__FILE__) . ' --endpoint';
-        exec($cmd . ' 2>&1', $out, $rc);
-        if ($rc !== 0 || !str_contains(implode('', $out), 'STATUS=400') || filesize($log) !== 0) return false;
-        putenv('IPLOG_TEST_BODY={"v":7,"fp":{"cores":8}}');
-        $out = [];
-        exec($cmd . ' 2>&1', $out, $rc);
-        $logged = (string)file_get_contents($log);
-        if (!($rc === 0 && str_contains(implode('', $out), 'STATUS=500')
-            && str_contains($logged, 'fingerprint write failed') && str_contains($logged, '1234')
-            && !str_contains($logged, 'private payload'))) return false;
-        foreach (['begin'=>500, 'read'=>500, 'missing'=>404, 'followup'=>200, 'send'=>200] as $mode=>$status) {
-            $out = [];
-            exec($cmd . ' ' . $mode . ' 2>&1', $out, $rc);
-            $body = implode('', $out);
-            if ($rc !== 0 || !str_contains($body, 'STATUS=' . $status)) return false;
-            if ($status === 200 && !str_contains($body, '{"ok":true,"fp_id":42}')) return false;
-            if ($mode === 'missing' && !str_contains($body, 'WRITES=1')) return false;
+        $GLOBALS['CFG'] = ['db'=>['name'=>'iplog_fixture'], 'site'=>['base'=>'https://links.example']];
+        foreach (['begin'=>500, 'read'=>500, 'write'=>500, 'unlinked'=>500, 'missing'=>404, 'followup'=>200, 'send'=>200] as $mode=>$status) {
+            $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
+            $pdo->mode = $mode;
+            $pdo->failWrite = $mode === 'write';
+            [$rc,$body] = receive_fingerprint('POST', 0, fn()=>'{"v":7,"fp":{"cores":8}}');
+            if ($rc !== $status || $pdo->inTransaction()) return false;
+            if ($mode === 'missing' && count($pdo->writes) !== 1) return false;
+            if ($status === 200) {
+                if ($body !== ['ok'=>true,'fp_id'=>42]) return false;
+                fingerprint_followup(42, fn()=>throw new RuntimeException('private payload'));
+            }
         }
-        $out = [];
-        exec(str_replace('--endpoint', '--slug-error', $cmd) . ' 2>&1', $out, $rc);
-        $logged = (string)file_get_contents($log);
-        return $rc === 0 && str_contains(implode('', $out), 'STATUS=303')
+        $_SESSION = [];
+        $_POST = ['action'=>'create','slug'=>'test','url'=>'https://target.example','csrf'=>'invalid'];
+        submit_slug_form();
+        if (isset($_SESSION['slug_form']) || !str_contains($_SESSION['slug_notice'][1], 'CSRF')) return false;
+        $_POST['csrf'] = csrf_token();
+        $pdo->failWrite = true;
+        submit_slug_form();
+        if (!str_contains($_SESSION['slug_notice'][1], 'see logs')) return false;
+        $pdo->mode = 'duplicate';
+        submit_slug_form();
+        $logged = file_get_contents($log);
+        return str_contains($_SESSION['slug_notice'][1], 'already exists') && str_contains($logged, '1234')
             && str_contains($logged, 'slug create failed') && str_contains($logged, 'fingerprint follow-up failed')
-            && !str_contains($logged, 'private payload');
+            && str_contains($logged, 'RuntimeException') && !str_contains($logged, 'private payload');
     } finally {
-        putenv('IPLOG_TEST_BODY');
+        ini_set('error_log', $old);
         unlink($log);
     }
 });
@@ -313,11 +350,29 @@ check('fingerprint message keeps partial measurements and measured zero', functi
     return str_contains($msg, '0×—@0') && str_contains($msg, 'cores=0') && str_contains($msg, 'touch=0')
         && !str_contains($msg, 'mem=') && \format_fingerprint_followup(7, []) === '';
 });
+check('click query and sparse Sec-Fetch preserve safe markers and UTF-8', function (): bool {
+    $visit = array_fill_keys(['country_code','city','region','country_name','asn_org','asn','is_proxy',
+        'browser','browser_v','os','device','accept_lang'], null) + ['ip_str'=>'192.0.2.1', 'kind'=>'click', 'slug'=>'guide',
+        'query_string'=>'issue=may&user[password]=SECRET', 'headers_json'=>json_encode(['sec-fetch-dest'=>'з','sec-fetch-site'=>'0'])];
+    $message = format_visit_message($visit);
+    return str_contains($message, '/guide?issue=may&amp;user[password]=REDACTED') && !str_contains($message, 'SECRET')
+        && str_contains($message, 'з · 0') && mb_check_encoding($message, 'UTF-8');
+});
+check('a broken GeoIP file leaves the other reader operational', function (): bool {
+    $log = tempnam(sys_get_temp_dir(), 'iplog_geo_');
+    $old = ini_set('error_log', $log);
+    $GLOBALS['CFG']['geo'] = ['city'=>__FILE__, 'asn'=>__DIR__.'/fixtures/asn.mmdb'];
+    try {
+        $row = geo_lookup('1.0.0.1');
+        return $row['city'] === null && $row['asn'] !== null && str_contains(file_get_contents($log),'geo city open');
+    } finally {
+        ini_set('error_log', $old);
+        unlink($log);
+    }
+});
 
-$src = (string)file_get_contents(dirname(__DIR__) . '/www/index.php');
-eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function serve_click_html(')));
-eval('namespace IpLoggerRegression; ' . substr($src, strpos($src, 'function handle_click('), strpos($src, 'function serve_pixel(') - strpos($src, 'function handle_click(')));
 check('initial target lookup failure returns 503 before rendering and logs no private data', function (): bool {
+    $GLOBALS['regression_pdo'] = new RecordingPDO();
     $log = tempnam(sys_get_temp_dir(), 'iplog_lookup_');
     $old = ini_set('error_log', $log);
     try {
@@ -340,8 +395,8 @@ check('public preview escapes HTML, separates internal markers, and defaults to 
     preg_match('~<head>(.*?)</head>~s', $html, $head);
     if (!str_contains($head[1], 'og:title') || !str_contains($head[1], 'og:description')
         || !str_contains($head[1], '&lt;name&gt; &quot;quoted&quot;')
-        || str_contains($head[1], 'TARGET_SECRET') || str_contains($head[1], '<script>')
-        || !str_contains($html, '<noscript><meta http-equiv="refresh"')
+        || str_contains(explode('<noscript>', $head[1])[0], 'TARGET_SECRET') || str_contains($head[1], '<script>')
+        || !str_contains($head[1], '<noscript><meta http-equiv="refresh"')
         || !str_contains($head[1], 'noindex,nofollow')) return false;
     ob_start();
     serve_click_html(8, 'https://second.example');
@@ -369,21 +424,45 @@ check('generated click JS keeps partial results through audio and hash timeout',
         return true;
     } finally { unlink($tmp); unlink($noVisit); }
 });
-check('each screen measurement keeps NULL distinct from a measured zero', function (): bool {
-    $src = (string)file_get_contents(dirname(__DIR__) . '/www/admin/visit.php');
-    preg_match('~<tr><th>screen</th><td>(.*?)</td></tr>~s', $src, $match);
-    $dash = static fn($v): string => $v === null ? '—' : (string)$v;
-    $fields = ['screen_w','screen_h','avail_w','avail_h'];
-    for ($mask=0; $mask<16; $mask++) {
-        $r = ['pixel_ratio'=>null, 'color_depth'=>null];
-        foreach ($fields as $i=>$key) $r[$key] = $mask & (1 << $i) ? 0 : null;
+check('production fingerprint template distinguishes empty fields, zero and escaped text', function (): bool {
+    foreach ([null, '', 0, '<b>'] as $value) {
+        $r = ['fingerprint_id'=>42, 'fp_raw'=>'{}', 'webgl_hash'=>'01234567', 'timezone_offset'=>-180,
+            'cookies_enabled'=>is_int($value) ? 0 : null, 'headless_score'=>is_int($value) ? 0 : null]
+            + array_fill_keys(['screen_w','screen_h','avail_w','avail_h','pixel_ratio','color_depth','cpu_cores',
+                'memory_gb','platform','languages','timezone','touch_points','do_not_track','canvas_hash','audio_hash',
+                'webgl_vendor','webgl_renderer','fonts','headless_signals'], $value);
         ob_start();
-        eval('?>' . $match[1]);
+        require dirname(__DIR__) . '/www/inc/visit_fingerprint.php';
         $actual = ob_get_clean();
-        $expected = $dash($r['screen_w']).'×'.$dash($r['screen_h']).' (avail '.$dash($r['avail_w']).'×'.$dash($r['avail_h']).') @—x · depth —';
-        if ($actual !== $expected) return false;
+        $v = match ($value) { 0=>'0', '<b>'=>'&lt;b&gt;', default=>'—' };
+        foreach (["{$v}×$v (avail {$v}×$v) @{$v}x · depth $v", "$v cores / $v GB", "<th>touch</th><td>$v</td>",
+            "$v (UTC+03:00)", '<code>01234567</code>', 'cookies=' . ($value === 0 ? '✗' : '—'),
+            $value === 0 ? '0 (none)' : 'n/a'] as $expected) {
+            if (!str_contains($actual, $expected)) throw new RuntimeException($expected);
+        }
     }
-    return true;
+    return utc_offset(210) === 'UTC-03:30' && utc_offset(0) === 'UTC+00:00' && utc_offset(null) === '—';
+});
+check('pixel never serves PHP source and unsafe legacy links return 409 before a write', function (): bool {
+    $pdo = $GLOBALS['regression_pdo'] = new RecordingPDO();
+    $pdo->mode = 'unsafe';
+    ob_start();
+    serve_pixel('index.php');
+    $gif = ob_get_clean();
+    ob_start();
+    handle_click('test', '');
+    $response = ob_get_clean();
+    return $gif === transparent_gif() && $response === '' && http_response_code() === 409 && count($pdo->writes) === 1;
+});
+check('owner opt-out cookie is signed, time limited and invalidated by a new password', function (): bool {
+    $GLOBALS['CFG']['admin']['pass_hash'] = 'test-hash';
+    $now = 1800000000;
+    $_COOKIE[MUTE_COOKIE] = mute_token($now+3600);
+    if (!browser_muted($now) || browser_muted($now+3600) || browser_muted($now-1)) return false;
+    $GLOBALS['CFG']['admin']['pass_hash'] = 'new-test-hash';
+    if (browser_muted($now)) return false;
+    $_COOKIE[MUTE_COOKIE] = [];
+    return !browser_muted($now);
 });
 restore_error_handler();
 exit($failed === 0 ? 0 : 1);

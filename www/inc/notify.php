@@ -43,20 +43,18 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
     $emoji = $kind === 'click' ? '🎯' : '👁';
     $head  = $emoji . ' <b>' . tg_escape($kind) . '</b>';
 
-    if ($visit['slug']) {
-        $head .= ' <code>/' . tg_escape($visit['slug']) . '</code>';
-        if (has_value($slug_row['label'] ?? null)) {
-            $head .= ' <i>(' . tg_escape($slug_row['label']) . ')</i>';
-        }
-    } else if (!empty($visit['request_path'])) {
-        $rp = $visit['request_path'];
+    if ($visit['slug'] || !empty($visit['request_path'])) {
+        $rp = $visit['slug'] ? '/' . $visit['slug'] : $visit['request_path'];
         if (mb_strlen($rp) > 160) $rp = mb_substr($rp, 0, 157) . '...';
         if (has_value($visit['query_string'] ?? null)) {
-            $q = (string)$visit['query_string'];
+            $q = redact_query((string)$visit['query_string']);
             if (mb_strlen($q) > 160) $q = mb_substr($q, 0, 157) . '...';
             $rp .= '?' . $q;
         }
         $head .= ' <code>' . tg_escape($rp) . '</code>';
+        if ($visit['slug'] && has_value($slug_row['label'] ?? null)) {
+            $head .= ' <i>(' . tg_escape($slug_row['label']) . ')</i>';
+        }
     }
 
     $lines = [$head];
@@ -125,15 +123,15 @@ function format_visit_message(array $visit, ?array $slug_row = null): string {
     if ($ch_parts) $lines[] = '📱 ' . tg_escape(implode(' · ', $ch_parts));
 
     // 🎯 Sec-Fetch — show ONLY when context is unusual (e.g. document/navigate = direct URL open)
-    if (!empty($hdrs['sec-fetch-dest']) || !empty($hdrs['sec-fetch-mode'])) {
+    if (isset($hdrs['sec-fetch-dest']) || isset($hdrs['sec-fetch-mode']) || isset($hdrs['sec-fetch-site'])) {
         $dest = $hdrs['sec-fetch-dest'] ?? '';
         $mode = $hdrs['sec-fetch-mode'] ?? '';
         $site = $hdrs['sec-fetch-site'] ?? '';
         $is_pixel_default = $dest === 'image' && $mode === 'no-cors';
         $is_click_default = $dest === 'document' && $mode === 'navigate';
         if (!($kind === 'pixel' ? $is_pixel_default : $is_click_default)) {
-            $sf = trim($dest . ' · ' . $mode . ' · ' . $site, " ·");
-            if ($sf) $lines[] = '🎯 ' . tg_escape($sf);
+            $sf = implode(' · ', array_filter(array_map('trim', [$dest, $mode, $site]), 'has_value'));
+            if ($sf !== '') $lines[] = '🎯 ' . tg_escape($sf);
         }
     }
 

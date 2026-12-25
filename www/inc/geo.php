@@ -4,6 +4,7 @@ declare(strict_types=1);
 use GeoIp2\Database\Reader;
 
 function geo_lookup(string $ip): array {
+    $ip = normalize_ip($ip);
     $cfg = $GLOBALS['CFG']['geo'];
     $out = [
         'country_code' => null, 'country_name' => null,

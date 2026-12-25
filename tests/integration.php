@@ -4,11 +4,15 @@
 declare(strict_types=1);
 ob_start();
 require dirname(__DIR__) . '/www/inc/util.php';
+require dirname(__DIR__) . '/www/inc/connection.php';
 require dirname(__DIR__) . '/www/inc/db.php';
-function admin_auth_or_login(): void {}
-function header_html(string $title): void {}
-function footer_html(): void {}
-function flag_emoji(?string $country): string { return ''; }
+require dirname(__DIR__) . '/www/inc/admin.php';
+require dirname(__DIR__) . '/www/inc/fingerprint.php';
+require dirname(__DIR__) . '/www/inc/public.php';
+require dirname(__DIR__) . '/www/inc/slug_form.php';
+require dirname(__DIR__) . '/www/inc/geo.php';
+require dirname(__DIR__) . '/www/vendor/autoload.php';
+
 function ensure(bool $ok, string $name): void {
     if (!$ok) throw new RuntimeException($name);
     echo "  ok   $name\n";
@@ -25,13 +29,42 @@ class ObservedStatement extends PDOStatement {
 
 function configure(string $name): void {
     $GLOBALS['CFG'] = ['db'=>['host'=>'127.0.0.1;port=33999', 'name'=>$name, 'user'=>'root', 'pass'=>''],
-        'site'=>['base'=>'https://links.example.com']];
+        'site'=>['base'=>'https://links.example.com'], 'admin'=>['pass_hash'=>'fixture-hash'],
+        'geo'=>['city'=>__DIR__.'/fixtures/city.mmdb', 'asn'=>__DIR__.'/fixtures/asn.mmdb']];
+    $_SERVER['REMOTE_ADDR'] = '2001:db8::1';
+    $_SERVER['REQUEST_TIME'] = 1800000000;
 }
 
-if (($argv[1] ?? '') === '--create-slug') {
+function submit_fp(int $id): array {
+    $request = json_encode(['v'=>$id,'fp'=>['cores'=>4]]);
+    return receive_fingerprint('POST', strlen($request), fn()=>$request);
+}
+
+if (($argv[1] ?? '') === '--worker') {
     if (!preg_match('/\Aiplog_test_[0-9a-f]{12}\z/', $argv[2])) exit(2);
     configure($argv[2]);
-    echo create_slug($argv[3], 'https://links.example.com/' . $argv[4], '', '', '') ? 'created' : 'cycle';
+    $pdo = db();
+    $pdo->exec('SET timestamp = ' . (int)$argv[3]);
+    $task = $argv[4];
+    if ($task === 'create') {
+        echo create_slug($argv[5], 'https://links.example.com/' . $argv[6], '', '', '') ? 'created' : 'cycle';
+        exit;
+    }
+    $gate = 'iplog:test:' . $argv[2];
+    if ((int)$pdo->query("SELECT GET_LOCK('$gate', 5)")->fetchColumn() !== 1) exit(3);
+    $pdo->exec("DO RELEASE_LOCK('$gate')");
+    if ($task === 'fp') {
+        [$code,$body] = submit_fp((int)$argv[5]);
+        echo $body['note'] ?? (isset($body['fp_id']) ? 'recorded' : "http$code");
+    } elseif ($task === 'delete') {
+        echo delete_visit((int)$argv[5]) ? 'deleted' : 'missing';
+    } elseif ($task === 'login') {
+        $_SERVER['REMOTE_ADDR'] = $argv[5];
+        echo login_attempt_allowed($last) ? ($last ? 'threshold' : 'allowed') : 'blocked';
+    } elseif ($task === 'reset') {
+        login_fails_reset();
+        echo 'reset';
+    } else exit(4);
     exit;
 }
 
@@ -49,17 +82,26 @@ function with_test_database(PDO $server, string $name, callable $test): void {
     }
 }
 
-function simultaneous_creates(PDO $server, string $name): void {
-    $lock = 'iplog:slugs:' . substr(hash('sha256', $name), 0, 48);
-    $server->query("SELECT GET_LOCK('$lock', 5)")->fetchColumn();
+function simultaneous(PDO $server, string $name, array $tasks): array {
+    $lock = $tasks[0][0] === 'create' ? 'iplog:slugs:' . substr(hash('sha256', $name), 0, 48) : 'iplog:test:' . $name;
+    if ((int)$server->query("SELECT GET_LOCK('$lock', 5)")->fetchColumn() !== 1) throw new RuntimeException('No test lock');
     $workers = [];
+    $ready = false;
     try {
-        foreach ([['one', 'two'], ['two', 'one']] as [$slug, $target]) {
-            $process = proc_open([PHP_BINARY, '-d', 'max_execution_time=20', __FILE__, '--create-slug', $name, $slug, $target],
+        $ts = db()->query('SELECT UNIX_TIMESTAMP()')->fetchColumn();
+        foreach ($tasks as $task) {
+            $process = proc_open([PHP_BINARY, '-d', 'max_execution_time=20', __FILE__, '--worker', $name, (string)$ts, ...$task],
                 [1=>['pipe', 'w'], 2=>['redirect', 1]], $pipes);
-            if (!is_resource($process)) throw new RuntimeException('Could not start slug creation worker');
+            if (!is_resource($process)) throw new RuntimeException('Could not start worker');
             $workers[] = [$process, $pipes[1]];
         }
+        $deadline = hrtime(true) + 3500000000;
+        do {
+            $count = $server->query("SELECT COUNT(*) FROM information_schema.PROCESSLIST
+                WHERE DB = '$name' AND STATE = 'User lock'")->fetchColumn();
+            if ((int)$count === count($tasks)) { $ready = true; break; }
+            usleep(10000);
+        } while (hrtime(true) < $deadline);
     } finally {
         $server->exec("DO RELEASE_LOCK('$lock')");
     }
@@ -67,10 +109,11 @@ function simultaneous_creates(PDO $server, string $name): void {
     foreach ($workers as [$process, $pipe]) {
         $results[] = stream_get_contents($pipe);
         fclose($pipe);
-        if (proc_close($process) !== 0) throw new RuntimeException('Slug creation worker failed');
+        if (proc_close($process) !== 0) throw new RuntimeException('Failed worker: ' . end($results));
     }
+    if (!$ready) throw new RuntimeException('Workers did not reach the lock barrier');
     sort($results);
-    ensure($results === ['created', 'cycle'], 'concurrent administrators cannot save mutual links');
+    return $results;
 }
 
 $name = 'iplog_test_' . bin2hex(random_bytes(6));
@@ -91,6 +134,7 @@ ensure((int)$exists->fetchColumn() === 0, 'fixture database is removed after con
 with_test_database($server, $name, static function (&$pdo) use ($server, $name): void {
     configure($name);
     $pdo = db();
+    $pdo->exec("SET sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
     date_default_timezone_set('Europe/Moscow');
     $clock = new DateTimeImmutable('2026-12-12 00:15:00 Europe/Moscow');
     $pdo->exec('SET timestamp = ' . $clock->getTimestamp());
@@ -99,6 +143,22 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     db()->exec("INSERT INTO slugs (slug,target_url,label) VALUES ('old','https://example.com','internal label')");
     db_init_schema();
     db_init_schema();
+    $pdo->exec('ALTER TABLE fingerprints DROP FOREIGN KEY fk_fp_visit, DROP INDEX uq_fp_visit, ADD INDEX idx_visit (visit_id)');
+    $pdo->exec('ALTER TABLE login_fails DROP INDEX idx_t');
+    $pdo->exec('INSERT INTO fingerprints (visit_id) VALUES (999), (999)');
+    try {
+        db_init_schema();
+        throw new RuntimeException('Invalid history accepted');
+    } catch (RuntimeException $e) {
+        ensure($e->getCode() === 1001 && (int)$pdo->query('SELECT COUNT(*) FROM fingerprints')->fetchColumn() === 2,
+            'migration stops without deleting ambiguous history');
+    }
+    $pdo->exec('DELETE FROM fingerprints WHERE visit_id = 999');
+    db_init_schema();
+    db_init_schema();
+    ensure($pdo->query("SHOW INDEX FROM login_fails WHERE Key_name='idx_t'")->fetchColumn() !== false
+        && !$pdo->query("SHOW INDEX FROM fingerprints WHERE Key_name='idx_visit'")->fetchColumn(),
+        'legacy table indexes upgraded without redundant visit index');
     $old = find_slug('OLD');
     ensure($old && $old['label'] === 'internal label' && $old['public_title'] === null, 'schema upgrade is idempotent and keeps existing slugs');
     db()->prepare('INSERT INTO slugs (slug,target_url,public_title,public_description) VALUES (?,?,?,?)')
@@ -106,8 +166,29 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     ensure(find_slug('preview')['public_description'] === 'Public & description', 'public metadata survives database round trip');
     db()->exec("INSERT INTO slugs (slug,target_url,enabled) VALUES ('middle','https://links.example.com/LOOP',0)");
     ensure(slug_has_cycle('loop','https://links.example.com/MIDDLE'), 'cycle detection includes disabled links and database case rules');
+    $pdo->exec("INSERT INTO slugs (slug,target_url,expires_at) VALUES ('expired','https://links.example.com/LOOP',NOW())");
+    ensure(find_slug('middle') === null && find_slug('expired') === null
+        && !slug_has_cycle('loop','https://links.example.com/MIDDLE', true)
+        && !slug_has_cycle('loop','https://links.example.com/expired', true)
+        && slug_has_cycle('loop','https://links.example.com/expired'), 'active route stops at disabled and expired slugs');
+    increment_slug_visits((int)$old['id']);
+    ensure((int)$pdo->query("SELECT visits_count FROM slugs WHERE slug='old'")->fetchColumn() === 1,
+        'only the requested counter increments');
+    $_COOKIE[MUTE_COOKIE] = mute_token($_SERVER['REQUEST_TIME']+3600);
+    ob_start();
+    handle_click('old', 'test');
+    $muted = ob_get_clean();
+    ob_start();
+    handle_pixel('index.php', 'test');
+    $mutedGif = ob_get_clean();
+    unset($_COOKIE[MUTE_COOKIE]);
+    ensure($mutedGif === transparent_gif() && str_contains($muted, 'Continue to example.com') && !str_contains($muted, 'const VID')
+        && (int)$pdo->query('SELECT COUNT(*) FROM visits')->fetchColumn() === 0
+        && (int)$pdo->query("SELECT visits_count FROM slugs WHERE slug='old'")->fetchColumn() === 1,
+        'muted browser receives the destination and pixel without visits, collection or counter changes');
     ensure(!slug_has_cycle('new','https://links.example.com/old'), 'acyclic local redirect chains remain allowed');
-    simultaneous_creates($server, $name);
+    ensure(simultaneous($server, $name, [['create','one','two'], ['create','two','one']]) === ['created','cycle'],
+        'concurrent administrators cannot save mutual links');
     ensure((int)$pdo->query("SELECT COUNT(*) FROM slugs WHERE slug IN ('one', 'two')")->fetchColumn() === 1,
         'only one mutual link persisted in the database');
     $base = $GLOBALS['CFG']['site']['base'];
@@ -132,9 +213,9 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
         && (int)$pdo->query('SELECT COUNT(*) FROM visits')->fetchColumn() === 0,
         'route lookup and inspection ignore case and return stored spelling without generating visits');
     $chain3 = (int)find_slug('chain3')['id'];
-    ensure(change_slug($chain3, 0) === 'updated' && change_slug($chain3, 0) === 'unchanged'
-        && change_slug($chain3, null) === 'deleted' && change_slug($chain3, 1) === 'missing'
-        && change_slug($chain3, null) === 'missing', 'stale or repeated slug mutations are distinguished');
+    ensure(change_slug($chain3, 0) === ['updated', 'CHAIN3'] && change_slug($chain3, 0) === ['unchanged','CHAIN3']
+        && change_slug($chain3, null) === ['deleted','CHAIN3'] && change_slug($chain3, 1) === ['missing',null]
+        && change_slug($chain3, null) === ['missing',null], 'mutations report the original slug and distinguish stale links');
     try {
         db()->exec("INSERT INTO slugs (slug,target_url) VALUES ('OLD','https://duplicate.example')");
         throw new RuntimeException('duplicate accepted');
@@ -147,16 +228,13 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     for ($i=0; $i<650; $i++) insert_visit($visit);
     for ($i=0; $i<21; $i++) insert_visit(['slug'=>'preview'] + $visit);
     db()->commit();
-    $_GET = ['slug'=>'OLD','days'=>0];
-    $page = (string)file_get_contents(dirname(__DIR__) . '/www/admin/index.php');
-    $page = str_replace("require __DIR__ . '/_common.php';", '', $page);
-    $page = str_replace(['<?php', 'declare(strict_types=1);'], ['', ''], substr($page, 0, strpos($page, '?>')))
-        . substr($page, strpos($page, '?>'));
+    $_GET = ['slug'=>'/OLD','days'=>''];
     ob_start();
-    eval($page);
+    require dirname(__DIR__) . '/www/inc/journal.php';
     $html = ob_get_clean();
     ensure(str_contains($html, 'matched: <b>650</b>') && str_contains($html, 'shown: <b>500</b>')
-        && str_contains($html, 'total (all): <b>671</b>'), 'filtered count remains exact above the 500-row display cap');
+        && str_contains($html, 'total (all): <b>671</b>') && str_contains($html, 'slug=OLD&amp;days=30')
+        && $_SESSION['journal_url'] === '/admin/?slug=OLD&days=0', 'filters survive period presets and return from visit above the 500-row cap');
     preg_match_all('~visit.php\?id=(\d+)~', $html, $ids);
     ensure(array_map('intval', $ids[1]) === range(650, 151), 'same-second visits use a stable descending ID order');
     $pdo->exec("UPDATE visits SET ts = '2026-12-11 20:30:00' WHERE id = 1");
@@ -175,13 +253,15 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     $pixel = insert_visit(['kind'=>'pixel', 'ip'=>inet_pton('2001:db8::1'), 'ip_str'=>'2001:db8::1',
         'referer'=>$target, 'user_agent'=>"Acc\xe9nt", 'accept_lang'=>"t\xe9st", 'query_string'=>'0',
         'headers_json'=>json_encode(['referer'=>$target, 'other'=>'keep'])] + $visit);
-    $click = insert_visit(['user_agent'=>"Acc\xe9nt", 'target_url'=>$target] + $visit);
+    $click = insert_visit(['user_agent'=>"Acc\xe9nt", 'target_url'=>$target, 'query_string'=>'user[password]=SECRET&issue=may',
+        'headers_json'=>json_encode(['x-api-token'=>'SECRET','sec-gpc'=>'1'])] + $visit);
     db_init_schema();
     db_init_schema();
     $stored = $pdo->query("SELECT * FROM visits WHERE id IN ($pixel, $click) ORDER BY id")->fetchAll();
     ensure($stored[0]['kind'] === 'pixel' && $stored[0]['query_string'] === '0' && $stored[0]['referer'] === $clean
         && json_decode($stored[0]['headers_json'], true) === ['referer'=>$clean, 'other'=>'keep']
-        && $stored[1]['target_url'] === $clean && mb_check_encoding($stored[0]['user_agent'], 'UTF-8')
+        && $stored[1]['target_url'] === $clean && $stored[1]['query_string'] === 'user[password]=REDACTED&issue=may'
+        && json_decode($stored[1]['headers_json'], true) === ['sec-gpc'=>'1'] && mb_check_encoding($stored[0]['user_agent'], 'UTF-8')
         && mb_check_encoding($stored[1]['user_agent'], 'UTF-8'), 'strict MariaDB retains both visit kinds and scrubs historical URL copies');
     foreach (['2001:db8::1', '2001:0db8:0:0:0:0:0:1', '203.0.113.7'] as $ip) {
         [$rows, $n] = visit_journal(['ip'=>inet_pton($ip)], 0);
@@ -230,5 +310,81 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     ensure(count($rows) === 1 && $matched === 1 && $total === $before
         && (int)$peer->query('SELECT COUNT(*) FROM visits')->fetchColumn() === $before + 1,
         'journal counts and rows share one snapshot while another connection inserts a visit');
+    foreach (['INSERT INTO fingerprints (visit_id) VALUES (2)'=>1062, 'INSERT INTO fingerprints (visit_id) VALUES (999999)'=>1452] as $sql=>$code) {
+        try {
+            $pdo->exec($sql);
+            throw new RuntimeException('Expected constraint failure');
+        } catch (PDOException $e) {
+            ensure($e->errorInfo[1] === $code, "database enforces visit relation ($code)");
+        }
+    }
+    $pdo->exec('DELETE FROM visits WHERE id=2');
+    ensure(!(bool)$pdo->query('SELECT 1 FROM fingerprints WHERE visit_id=2')->fetchColumn(), 'cascade handles direct SQL deletion');
+    $long = str_repeat('😀', 17000);
+    foreach ([
+        ['gpu'=>'é', 'fonts'=>$long, 'hlSig'=>[$long], 'canvas'=>"12345678\n"],
+        ['gpu'=>["bad\xff", ['object']], 'tz'=>str_repeat('я',90), 'scr'=>[[],null,-1,1e30], 'touch'=>0],
+        ['gpu'=>false, 'dpr'=>'1e20', 'mem'=>99999999, 'langs'=>['a',[],'b'], 'scr'=>'bad'],
+    ] as $i=>$payload) {
+        $vid = insert_visit($visit);
+        $fid = attach_fingerprint($vid, $payload);
+        $fp = $pdo->query("SELECT * FROM fingerprints WHERE id=$fid")->fetch();
+        ensure(match ($i) {
+            0 => $fp['webgl_vendor'] === null && $fp['canvas_hash'] === null && strlen($fp['fonts']) === 65532
+                && strlen($fp['headless_signals']) === 65532 && mb_check_encoding($fp['fonts'],'UTF-8'),
+            1 => $fp['touch_points'] === 0 && mb_strlen($fp['timezone']) === 64 && $fp['avail_h'] === 2147483647,
+            2 => $fp['languages'] === 'a,b' && (float)$fp['memory_gb'] === 999.9 && (float)$fp['pixel_ratio'] === 999.99,
+        }, "strict-mode fingerprint case $i");
+    }
+    $now = $clock->getTimestamp();
+    $pdo->exec("SET timestamp = $now");
+    $vid = insert_visit($visit);
+    $pdo->exec('SET timestamp = ' . ($now+301));
+    ensure(submit_fp($vid) === [409,['ok'=>false,'err'=>'expired']] && submit_fp($pixel)[0] === 404,
+        'endpoint rejects expired clicks and pixel IDs');
+    $vid = insert_visit($visit);
+    ensure(isset(submit_fp($vid)[1]['fp_id']) && submit_fp($vid)[1]['note'] === 'already_recorded',
+        'endpoint claims each fresh click once');
+    $vid = insert_visit($visit);
+    ensure(simultaneous($server, $name, [['fp',$vid],['fp',$vid]]) === ['already_recorded','recorded']
+        && (int)$pdo->query("SELECT COUNT(*) FROM fingerprints WHERE visit_id=$vid")->fetchColumn() === 1,
+        'concurrent fingerprint requests share one claim');
+    $vid = insert_visit($visit);
+    $results = simultaneous($server, $name, [['fp',$vid],['delete',$vid]]);
+    ensure(in_array($results, [['deleted','recorded'],['deleted','http404']], true)
+        && !$pdo->query("SELECT 1 FROM fingerprints WHERE visit_id=$vid")->fetchColumn()
+        && !$pdo->query("SELECT 1 FROM visits WHERE id=$vid")->fetchColumn(),
+        'fingerprint versus deletion leaves no orphans');
+    $pdo->exec("SET timestamp = $now");
+    for ($i=1; $i<=4; $i++) {
+        if (!login_attempt_allowed($last) || $last) throw new RuntimeException('Unexpected login threshold');
+    }
+    $pdo->exec('SET timestamp = ' . ($now-5));
+    ensure(simultaneous($server, $name, [['login','2001:db8::2'],['login','2001:db8::3']]) === ['blocked','threshold']
+        && !login_attempt_allowed($last) && !$last, 'one threshold across IPv6 /64 despite backwards clock step');
+    $pdo->exec('SET timestamp = ' . ($now-5+LOGIN_LOCK_SEC));
+    ensure(login_attempt_allowed($last) && !$last, 'new login slot at the exact expiration boundary');
+    ensure(simultaneous($server, $name, [['login','2001:db8::2'],['reset']]) === ['allowed','reset'],
+        'concurrent reset cannot cause spurious rejection');
+    login_fails_reset();
+    $_SERVER['REMOTE_ADDR'] = '::ffff:192.0.2.1';
+    login_attempt_allowed();
+    $_SERVER['REMOTE_ADDR'] = '192.0.2.1';
+    login_fails_reset();
+    ensure((int)$pdo->query('SELECT COUNT(*) FROM login_fails')->fetchColumn() === 0, 'mapped IPv4 shares one guard key');
+    $note = str_repeat('😀',255);
+    save_visit_note($pixel, $note);
+    foreach ([$note.'x', "\xff", []] as $invalid) {
+        try { save_visit_note($pixel, $invalid); throw new RuntimeException('Invalid note accepted'); }
+        catch (InvalidArgumentException $e) {}
+    }
+    ensure($pdo->query("SELECT note FROM visits WHERE id=$pixel")->fetchColumn() === $note,
+        'invalid UTF-8, structured and oversized notes cannot overwrite a valid Unicode note');
+    save_visit_note($pixel, '');
+    ensure($pdo->query("SELECT note FROM visits WHERE id=$pixel")->fetchColumn() === null, 'empty note is cleared');
+    $city = geo_lookup('::ffff:81.2.69.160');
+    $asn = geo_lookup('1.0.0.1');
+    ensure($city['country_code'] === 'GB' && $asn['asn'] !== null && !array_filter(geo_lookup('10.0.0.1')),
+        'synthetic GeoIP readers handle mapped IPv4, city, ASN and private addresses');
     echo "INTEGRATION PASS\n";
 });

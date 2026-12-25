@@ -4,10 +4,16 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const html = fs.readFileSync(process.argv[2], 'utf8');
-const scripts = input => Array.from(input.matchAll(/<script>([\s\S]*?)<\/script>/g), m => new vm.Script(m[1]));
+const scripts = input => Array.from(input.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g), m => new vm.Script(m[1]));
 const target = 'https://target.example/?token=TARGET_SECRET';
 const [fallback, main] = scripts(html);
-assert.match(html, /<a href="https:\/\/target.example\/\?token=TARGET_SECRET" id="continue">/);
+assert.match(html, /<a href="https:\/\/target.example\/\?token=TARGET_SECRET" id="continue" rel="noreferrer">Continue to target.example<\/a>/);
+assert.equal(new Set([...html.matchAll(/<script nonce="([^"]+)"/g)].map(m=>m[1])).size, 1);
+assert.match(html, /<meta name="referrer" content="no-referrer">/);
+for (const path of ['/other\\..\\loop','/other/%2e%2e/loop','/%6Coop']) {
+  assert.equal(decodeURIComponent(new URL('https://links.example.com' + path).pathname), '/loop');
+}
+assert.equal(new URL('https://[2001:0db8::1]/loop').hostname, '[2001:db8::1]');
 function browser(stall, touch) {
   const timers = [], posts = [], redirects = [];
   const link = {};
@@ -36,7 +42,7 @@ function browser(stall, touch) {
   sandbox.window = sandbox;
   const ctxVM = vm.createContext(sandbox);
   const run = script => script.runInContext(ctxVM, {timeout:1000});
-  return {timers, posts, redirects, run, link};
+  return {timers, posts, redirects, run, link, sandbox};
 }
 const drain = async () => {for(let i=0;i<40;i++) await Promise.resolve()};
 async function scenario(stall, touch) {
@@ -46,7 +52,7 @@ async function scenario(stall, touch) {
   await drain();
   if (stall) {
     assert.equal(posts.length, 0);
-    timers.find(t=>t.ms===1000).fn();
+    timers.find(t=>t.ms===(stall === 'audio' ? 200 : 1000)).fn();
     await drain();
   }
   assert.equal(posts.length, 1);
@@ -56,7 +62,8 @@ async function scenario(stall, touch) {
   assert.equal(fp.touch, touch ?? null);
   assert.equal(fp.dpr, touch === undefined ? null : 0);
   assert.ok(fp.tz);
-  assert.equal(fp.to, stall ? 1 : undefined);
+  assert.equal(fp.to, stall === 'hash' ? 1 : undefined);
+  assert.equal(fp.audioTo, stall === 'audio' ? 1 : undefined);
   if(stall !== 'hash') {
     assert.ok(fp.canvas);
     assert.ok(fp.gpu);
@@ -71,6 +78,53 @@ async function scenario(stall, touch) {
 (async()=>{
   for (const stall of [null,'audio','hash']) await scenario(stall);
   await scenario(null, 0);
+  for (const ua of ['Android; wv) Chrome/123 Mobile','Android Chrome/123','Tablet Chrome/123','SamsungBrowser Chrome/123']) {
+    const b = browser();
+    Object.assign(b.sandbox.navigator, {userAgent:ua, plugins:[]});
+    delete b.sandbox.chrome;
+    b.run(fallback);
+    b.run(main);
+    await drain();
+    assert.equal(b.posts[0].fp.hl, 0);
+  }
+  const broken = browser();
+  delete broken.sandbox.screen;
+  broken.run(fallback);
+  broken.run(main);
+  await drain();
+  assert.match(broken.posts[0].fp.err, /screen/);
+  assert.equal(broken.posts[0].fp.to, undefined);
+  assert.deepEqual(broken.redirects, [target]);
+
+  for (const support of ['keepalive','beacon','refused']) {
+    const b = browser();
+    let beacon;
+    b.sandbox.Blob = Blob;
+    if (support === 'keepalive') b.sandbox.Request = class {get keepalive(){return true}};
+    b.sandbox.navigator.sendBeacon = (url, body) => {
+      beacon = {url, body};
+      return support !== 'refused';
+    };
+    b.run(fallback);
+    b.run(main);
+    await drain();
+    assert.equal(!!beacon, support !== 'keepalive');
+    if (beacon) {
+      assert.equal(beacon.url, '/fp.php');
+      assert.equal(beacon.body.type, 'application/json');
+      assert.equal(JSON.parse(await beacon.body.text()).v, 7);
+    }
+    assert.equal(b.posts.length, support === 'beacon' ? 0 : 1);
+    assert.deepEqual(b.redirects, [target]);
+    assert.equal(b.link.onclick({preventDefault(){assert.fail('retry must stay clickable')}}), true);
+  }
+  const manual = browser();
+  manual.run(fallback);
+  let prevented = false;
+  manual.link.onclick({preventDefault(){prevented=true}});
+  manual.timers[0].fn();
+  assert.equal(prevented, true);
+  assert.deepEqual(manual.redirects, [target]);
   const disabled = browser();
   disabled.run(fallback); // The main block does not parse in an older browser.
   disabled.timers[0].fn();
@@ -106,7 +160,22 @@ async function scenario(stall, touch) {
     addEventListener(event, fn){this.click = fn}
   };
   const navigator = {clipboard:{writeText(value){assert.equal(value, address.value); return Promise.resolve()}}};
-  admin.runInNewContext({document:{querySelector(){return label}, querySelectorAll(){return [button]}}, navigator}, {timeout:1000});
+  const title = {...label, value:''}, description = {...label, value:'<script>'};
+  const nodes = {'#create-slug input[name=label]':label, '#create-slug input[name=public_title]':title,
+    '#create-slug input[name=public_description]':description};
+  admin.runInNewContext({document:{querySelector(s){return nodes[s] ??= {}}, querySelectorAll(){return [button]}}, navigator}, {timeout:1000});
+  assert.equal(nodes['#preview-title'].textContent, 'Loading…');
+  assert.equal(nodes['#preview-description'].textContent, '<script>');
+  assert.match(nodes['#preview-hint'].textContent, /title/);
+  title.value = '😀'.repeat(120);
+  title.validate();
+  assert.equal(title.error, '');
+  assert.equal(nodes['#title-count'].textContent, '120/120');
+  title.value += 'a';
+  description.value = '😀'.repeat(301);
+  description.validate();
+  assert.match(title.error, /120/);
+  assert.match(description.error, /300/);
   assert.equal(label.error, '');
   label.value += '😀';
   label.validate();

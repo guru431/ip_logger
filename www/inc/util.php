@@ -1,15 +1,23 @@
 <?php
 declare(strict_types=1);
 
-function ip_in_cidr(string $ip, string $cidr): bool {
-    if (strpos($cidr, '/') === false) {
-        $cidr .= (strpos($ip, ':') !== false) ? '/128' : '/32';
+function normalize_ip(string $ip): string {
+    $bytes = inet_pton($ip);
+    if ($bytes === false) return $ip;
+    if (strlen($bytes) === 16 && str_starts_with($bytes, str_repeat("\0", 10) . "\xff\xff")) {
+        $bytes = substr($bytes, 12);
     }
-    [$subnet, $bits] = explode('/', $cidr, 2);
-    $bits = (int)$bits;
-    $ipb = @inet_pton($ip);
-    $sub = @inet_pton($subnet);
+    return inet_ntop($bytes);
+}
+
+function ip_in_cidr(string $ip, string $cidr): bool {
+    [$subnet, $mask] = array_pad(explode('/', $cidr, 2), 2, null);
+    if ($mask !== null && !preg_match('~\A(?:0|[1-9][0-9]{0,2})\z~', $mask)) return false;
+    $ipb = inet_pton(normalize_ip($ip));
+    $sub = inet_pton(normalize_ip($subnet));
     if ($ipb === false || $sub === false || strlen($ipb) !== strlen($sub)) return false;
+    $bits = $mask === null ? strlen($sub) * 8 : (int)$mask;
+    if ($mask !== null && strlen($sub) === 4 && str_contains($subnet, ':')) $bits -= 96;
     if ($bits < 0 || $bits > strlen($ipb) * 8) return false;
 
     $bytes = intdiv($bits, 8);
@@ -32,7 +40,7 @@ function is_trusted_proxy(string $ip): bool {
 }
 
 function client_ip(): string {
-    $remote = $_SERVER['REMOTE_ADDR'] ?? '';
+    $remote = normalize_ip($_SERVER['REMOTE_ADDR'] ?? '');
 
     // Forwarded headers (X-Forwarded-For / CF-Connecting-IP) are
     // attacker-controlled and only trustworthy when the direct peer is a known
@@ -49,7 +57,7 @@ function client_ip(): string {
     if (!empty($GLOBALS['CFG']['trust_cf_header'])) {
         $cf = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '';
         if ($cf !== '' && filter_var($cf, FILTER_VALIDATE_IP)) {
-            return $cf;
+            return normalize_ip($cf);
         }
     }
 
@@ -61,9 +69,9 @@ function client_ip(): string {
         $parts = array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']));
         for ($i = count($parts) - 1; $i >= 0; $i--) {
             $p = $parts[$i];
-            if ($p === '' || !filter_var($p, FILTER_VALIDATE_IP)) continue;
+            if ($p === '' || !filter_var($p, FILTER_VALIDATE_IP)) break;
             if (is_trusted_proxy($p)) continue;
-            return $p;
+            return normalize_ip($p);
         }
     }
 
@@ -73,29 +81,31 @@ function client_ip(): string {
     return $remote;
 }
 
+function sensitive_key(string $name): bool {
+    return (bool)preg_match('~(?:^|[\s._\[\]-])(?:token|key|apikey|secret|clientsecret|pass(?:word|wd)?|pwd|auth(?:orization|key)?|session(?:id)?|(?:php)?sessid|sig(?:nature)?|credentials?|jwt|bearer|rlkey|cookie)(?:$|[\s._\[\]-])~i', trim($name));
+}
+
+function redact_headers(array $headers): array {
+    foreach ($headers as $name => $value) {
+        if (sensitive_key((string)$name)) unset($headers[$name]);
+        elseif (strcasecmp((string)$name, 'referer') === 0 && is_string($value)) $headers[$name] = redact_url($value);
+    }
+    return $headers;
+}
+
 function all_request_headers(): array {
-    // Never capture credential-bearing headers: they would be persisted in the
-    // DB (visits.headers_json) and could leak secrets sent to the endpoint.
-    // A denylist can never be exhaustive, so query strings are additionally
-    // scrubbed by redact_query() before storage — see that function.
-    static $deny = [
-        'cookie' => 1, 'authorization' => 1, 'proxy-authorization' => 1,
-        'x-api-key' => 1, 'x-auth-token' => 1, 'x-amz-security-token' => 1,
-        'x-csrf-token' => 1, 'x-xsrf-token' => 1, 'api-key' => 1,
-    ];
     $h = [];
     foreach ($_SERVER as $k => $v) {
         if (strncmp($k, 'HTTP_', 5) === 0) {
             $name = strtolower(str_replace('_', '-', substr($k, 5)));
-            if (isset($deny[$name])) continue;
-            $h[$name] = $name === 'referer' ? redact_url((string)$v) : (string)$v;
+            $h[$name] = (string)$v;
         }
     }
     foreach (['CONTENT_TYPE', 'CONTENT_LENGTH'] as $k) {
         if (!empty($_SERVER[$k])) $h[strtolower(str_replace('_', '-', $k))] = (string)$_SERVER[$k];
     }
     if (!empty($_SERVER['SERVER_PROTOCOL'])) $h['_protocol'] = (string)$_SERVER['SERVER_PROTOCOL'];
-    return $h;
+    return redact_headers($h);
 }
 
 function ch_unwrap(string $v): string {
@@ -109,13 +119,11 @@ function redact_query(?string $qs): ?string {
     // caller may append a real secret (?token=...&api_key=...). Mask the VALUE
     // of known-sensitive keys so it is neither stored nor forwarded.
     if ($qs === null || $qs === '') return $qs;
-    static $secret = '~^(token|key|secret|password|passwd|pwd|auth|apikey|api_key|access_token|session|sig|signature)$~i';
     $parts = preg_split('~([&;])~', $qs, -1, PREG_SPLIT_DELIM_CAPTURE);
     for ($i = 0; $i < count($parts); $i += 2) {
         $pair = $parts[$i];
         $kv = explode('=', $pair, 2);
-        $root = explode('[', urldecode($kv[0]), 2)[0];
-        if (count($kv) === 2 && preg_match($secret, $root)) {
+        if (count($kv) === 2 && sensitive_key(urldecode(urldecode($kv[0])))) {
             $parts[$i] = $kv[0] . '=REDACTED';
         }
     }
@@ -124,7 +132,7 @@ function redact_query(?string $qs): ?string {
 
 function redact_url(?string $url): ?string {
     if ($url === null || $url === '') return $url;
-    [$address, $fragment] = array_pad(explode('#', $url, 2), 2, '');
+    [$address, $fragment] = array_pad(explode('#', ltrim($url), 2), 2, '');
     [$path, $query] = array_pad(explode('?', $address, 2), 2, null);
     $path = preg_replace('~^((?:[a-z][a-z0-9+.-]*:)?//)[^/]*@~i', '$1', $path);
     // Preserve short named anchors, drop fragments that can contain route data.
@@ -149,17 +157,24 @@ function log_db_error(string $context, Throwable $e): void {
     error_log($context . ': ' . get_class($e) . ' code=' . $e->getCode() . ' driver=' . $driver);
 }
 
+const RESERVED_SLUGS = ['admin', 'inc', 'lib', 'vendor', 'geoip', 'fp', 'index', 'robots', 'favicon', 'i', 'readme'];
+
 function request_slug(string $path): ?string {
     if (!preg_match('~\A/([^/]+)/?\z~', $path, $match)) return null;
     $slug = rawurldecode($match[1]);
     return preg_match('~\A[A-Za-z0-9_-]{3,32}\z~', $slug) ? $slug : null;
 }
 
+function canonical_host(string $host): string {
+    if (str_starts_with($host, '[')) return normalize_ip(trim($host, '[]'));
+    return strtolower(rtrim($host, '.'));
+}
+
 function local_target_slug(string $url, string $base): ?string {
-    $u = parse_url($url);
+    $u = parse_url(str_replace('\\', '/', $url));
     $b = parse_url($base);
     if (!$u || !$b || !isset($u['host'], $b['host'])) return null;
-    if (strtolower(rtrim($u['host'], '.')) !== strtolower(rtrim($b['host'], '.'))) return null;
+    if (canonical_host($u['host']) !== canonical_host($b['host'])) return null;
     if (!in_array(strtolower($u['scheme'] ?? ''), ['http', 'https'], true)) return null;
     $port = $u['port'] ?? (strtolower($u['scheme']) === 'https' ? 443 : 80);
     $basePort = $b['port'] ?? (strtolower($b['scheme'] ?? '') === 'https' ? 443 : 80);
@@ -223,8 +238,17 @@ function inspect_slug(string $slug, string $base, array $rows): array {
 }
 
 function looks_like_proxy(array $headers): bool {
-    $markers = ['via', 'forwarded', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'x-proxy-id'];
-    foreach ($markers as $m) if (isset($headers[$m])) return true;
+    if (isset($headers['via']) || isset($headers['x-proxy-id']) || isset($headers['forwarded'])) return true;
+    if (!is_trusted_proxy($_SERVER['REMOTE_ADDR'] ?? '')) {
+        return isset($headers['x-forwarded-for']) || isset($headers['x-real-ip']) || isset($headers['cf-connecting-ip']);
+    }
+    if (isset($headers['cf-connecting-ip']) && empty($GLOBALS['CFG']['trust_cf_header'])) return true;
+    $client = client_ip();
+    foreach (array_reverse(explode(',', $headers['x-forwarded-for'] ?? '')) as $part) {
+        $ip = normalize_ip(trim($part));
+        if (!filter_var($ip, FILTER_VALIDATE_IP)) break;
+        if (!is_trusted_proxy($ip) && $ip !== $client) return true;
+    }
     return false;
 }
 
@@ -237,18 +261,65 @@ function generate_slug(int $len = 6): string {
 }
 
 function ip_to_binary(string $ip): string {
-    $b = @inet_pton($ip);
+    $b = inet_pton(normalize_ip($ip));
     return $b !== false ? $b : '';
 }
 
+function normalized_url(string $url, ?string &$error = null): ?string {
+    $error = 'Enter a valid http(s) URL without spaces, controls or backslashes';
+    if (!mb_check_encoding($url, 'UTF-8') || preg_match('~[\x00-\x20\x7f\\\\]~', $url)
+        || !preg_match('~\A(https?://(?:[^/?#@]*@)?)(\[[^]]+\]|[^/?#:@]+)(.*)\z~i', $url, $parts)) return null;
+    [, $prefix, $host, $rest] = $parts;
+    if (preg_match('/[^\x00-\x7f]/', $host)) {
+        if (!function_exists('idn_to_ascii')) {
+            $error = 'Enter the domain in Punycode (xn--…) or install PHP intl';
+            return null;
+        }
+        $host = idn_to_ascii($host, IDNA_NONTRANSITIONAL_TO_ASCII);
+        if ($host === false) return null;
+    }
+    $url = $prefix . $host . preg_replace_callback('/[\x80-\xff]+/', fn($m) => rawurlencode($m[0]), $rest);
+    if (strlen($url) > 65535 || !filter_var($url, FILTER_VALIDATE_URL)) return null;
+    $error = null;
+    return $url;
+}
+
 function safe_url(string $url): bool {
-    if (!filter_var($url, FILTER_VALIDATE_URL)) return false;
-    $scheme = parse_url($url, PHP_URL_SCHEME);
-    return in_array(strtolower((string)$scheme), ['http', 'https'], true);
+    return normalized_url($url) !== null;
+}
+
+function html_headers(): string {
+    $nonce = base64_encode(random_bytes(16));
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, private');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+    header('X-Frame-Options: DENY');
+    header("Content-Security-Policy: script-src 'nonce-$nonce'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+    return $nonce;
+}
+
+const MUTE_COOKIE = 'IPLOGMUTE';
+
+function mute_token(int $expires): string {
+    $key = $GLOBALS['CFG']['admin']['pass_hash'] ?? '';
+    if ($key === '' || $key === '<bcrypt-hash>') return '';
+    return $expires . '.' . hash_hmac('sha256', 'mute:' . $expires, $key);
+}
+
+function browser_muted(int $now): bool {
+    $cookie = $_COOKIE[MUTE_COOKIE] ?? null;
+    if (!is_string($cookie) || !preg_match('/\A(\d{10})\.[0-9a-f]{64}\z/', $cookie, $m)) return false;
+    $expires = (int)$m[1];
+    return $expires > $now && $expires <= $now + 3600 && hash_equals(mute_token($expires), $cookie);
 }
 
 function parse_ua(string $ua): array {
-    $out = ['browser' => '', 'browser_v' => '', 'os' => '', 'device' => 'desktop'];
+    $out = ['browser' => '', 'browser_v' => '', 'os' => '', 'device' => ''];
+    if (stripos($ua, 'GoogleImageProxy') !== false) return ['browser'=>'GoogleImageProxy'] + $out;
+    if (preg_match('~\b(curl|wget|python(?:-[a-z0-9]+)?|Go-http-client|Java)/([\d.]+)~i', $ua, $m)) {
+        return ['browser'=>substr($m[1], 0, 40), 'browser_v'=>substr($m[2], 0, 40)] + $out;
+    }
     // iOS browsers reuse the Safari token, so match their own markers (EdgiOS,
     // OPiOS, FxiOS, CriOS) BEFORE the generic Version/…Safari branch.
     if     (preg_match('~(?:Edg|EdgA|EdgiOS)/([\d.]+)~', $ua, $m))   { $out['browser']='Edge';    $out['browser_v']=$m[1]; }
@@ -256,7 +327,6 @@ function parse_ua(string $ua): array {
     elseif (preg_match('~(?:Firefox|FxiOS)/([\d.]+)~', $ua, $m))     { $out['browser']='Firefox'; $out['browser_v']=$m[1]; }
     elseif (preg_match('~(?:Chrome|CriOS)/([\d.]+)~', $ua, $m))      { $out['browser']='Chrome';  $out['browser_v']=$m[1]; }
     elseif (preg_match('~Version/([\d.]+).*Safari~', $ua, $m))       { $out['browser']='Safari';  $out['browser_v']=$m[1]; }
-    elseif (preg_match('~(curl|wget|python|Go-http-client|Java)/([\d.]+)~i', $ua, $m)) { $out['browser']=$m[1]; $out['browser_v']=$m[2]; }
 
     if     (preg_match('~Windows NT 10\.0~', $ua))          $out['os']='Windows 10/11';
     elseif (preg_match('~Windows NT ([\d.]+)~', $ua, $m))   $out['os']='Windows '.$m[1];
@@ -272,6 +342,7 @@ function parse_ua(string $ua): array {
     if     (preg_match('~iPad|Tablet~', $ua))            $out['device']='tablet';
     elseif (preg_match('~Android(?!.*Mobile)~', $ua))    $out['device']='tablet';
     elseif (preg_match('~Mobile|Android|iPhone~', $ua))  $out['device']='mobile';
+    elseif (($out['browser'] !== '' || $out['os'] !== '') && !preg_match('~bot|spider|crawler|preview~i', $ua)) $out['device']='desktop';
 
     // Version and OS strings are copied from the attacker-controlled UA with no
     // length bound ("Chrome/" + 100 digits). Cut them to the visits.browser_v /

@@ -20,8 +20,8 @@ function admin_config(string $file): array {
         $env = getenv();
         unset($env['ADMIN_PASS'], $env['IPLOG_ADMIN_PASS']);
         $child = proc_open(['/usr/bin/timeout', '--kill-after=2s', '10s', '/usr/sbin/runuser', '-u', 'www-data', '--', PHP_BINARY,
-            '-d', 'display_errors=0', '-d', 'log_errors=0', '-r', $reader, $file],
-            [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, null, $env);
+            '-d', 'display_errors=0', '-d', 'display_startup_errors=0', '-d', 'log_errors=0', '-r', $reader, $file],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, $env);
         if (!is_resource($child)) throw new RuntimeException('Cannot read config.php as www-data');
         $result = stream_get_contents($pipes[1]);
         fclose($pipes[1]);
@@ -85,6 +85,7 @@ function rewrite_admin_config(string $source, string $user, string $hash): strin
 }
 
 function set_admin_password(string $file, string $user, string $pass): void {
+    if (is_link($file)) throw new RuntimeException('Refusing a config.php symlink');
     $source = file_get_contents($file);
     if ($source === false) throw new RuntimeException('Cannot read config.php');
     $hash = password_hash($pass, PASSWORD_BCRYPT);
@@ -120,20 +121,40 @@ function set_admin_password(string $file, string $user, string $pass): void {
     }
 }
 
+function read_admin_password(): string {
+    $pass = getenv('IPLOG_ADMIN_PASS');
+    if ($pass !== false && $pass !== '') return $pass;
+    if (!stream_isatty(STDIN)) return rtrim((string)fgets(STDIN), "\r\n");
+    $mode = exec('stty -g', $status);
+    if ($status !== 0 || !$mode) throw new RuntimeException('Cannot read terminal settings');
+    try {
+        exec('stty -echo', $status);
+        if ($status !== 0) throw new RuntimeException('Cannot disable terminal echo');
+        fwrite(STDERR, 'Admin password: ');
+        $pass = rtrim((string)fgets(STDIN), "\r\n");
+        fwrite(STDERR, "\nRepeat password: ");
+        if (!hash_equals($pass, rtrim((string)fgets(STDIN), "\r\n"))) throw new RuntimeException('Passwords differ');
+        return $pass;
+    } finally {
+        exec('stty ' . escapeshellarg($mode), $status);
+        fwrite(STDERR, "\n");
+        if ($status !== 0) throw new RuntimeException('Could not restore terminal settings');
+    }
+}
+
 // IPLOG_ADMIN_PASS=... php set_admin.php [user]. With no argument the login stays the same.
 $cfgFile = dirname(__DIR__) . '/inc/config.php';
 try {
-    $admin = admin_config($cfgFile);
+    if (is_link($cfgFile)) throw new RuntimeException('Refusing a config.php symlink');
     if (($argv[1] ?? '') === '--status') {
+        $admin = admin_config($cfgFile);
         echo $admin['pass_hash'] === '<bcrypt-hash>' ? "placeholder\n" : "configured\n";
         exit;
     }
+    $pass = read_admin_password();
+    if (strlen($pass) > 72) throw new RuntimeException('bcrypt passwords must be at most 72 bytes');
+    $admin = admin_config($cfgFile);
     $user = ($argv[1] ?? '') === '--' ? ($argv[2] ?? '') : ($argv[1] ?? $admin['user']);
-    $pass = getenv('IPLOG_ADMIN_PASS');
-    if ($pass === false || $pass === '') {
-        fwrite(STDERR, 'Admin password: ');
-        $pass = rtrim((string)fgets(STDIN), "\r\n");
-    }
     if ($user === '' || $pass === '') throw new RuntimeException('Empty user or password');
     set_admin_password($cfgFile, $user, $pass);
     echo "Admin password updated\n";

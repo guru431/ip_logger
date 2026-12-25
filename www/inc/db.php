@@ -1,22 +1,6 @@
 <?php
 declare(strict_types=1);
 
-function db(): PDO {
-    static $pdo = null;
-    if ($pdo === null) {
-        $cfg = $GLOBALS['CFG']['db'];
-        $dsn = "mysql:host={$cfg['host']};dbname={$cfg['name']};charset=utf8mb4";
-        $conn = new PDO($dsn, $cfg['user'], $cfg['pass'], [
-            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES   => false,
-        ]);
-        $conn->exec("SET time_zone = '+00:00'");
-        $pdo = $conn;
-    }
-    return $pdo;
-}
-
 function db_init_schema(): void {
     $sql = <<<'SQL'
 CREATE TABLE IF NOT EXISTS slugs (
@@ -97,14 +81,16 @@ CREATE TABLE IF NOT EXISTS fingerprints (
     headless_signals TEXT,
     raw_json JSON,
     received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_visit (visit_id),
+    UNIQUE KEY uq_fp_visit (visit_id),
+    CONSTRAINT fk_fp_visit FOREIGN KEY (visit_id) REFERENCES visits(id) ON DELETE CASCADE,
     INDEX idx_canvas (canvas_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS login_fails (
     ip VARBINARY(16) NOT NULL PRIMARY KEY,
     n INT UNSIGNED NOT NULL,
-    t INT UNSIGNED NOT NULL
+    t INT UNSIGNED NOT NULL,
+    INDEX idx_t (t)
 ) ENGINE=InnoDB;
 SQL;
     $pdo = db();
@@ -112,8 +98,31 @@ SQL;
         $stmt = trim($stmt);
         if ($stmt !== '') $pdo->exec($stmt);
     }
-    // Idempotent migration for hosts installed before public link previews.
-    $pdo->exec('ALTER TABLE slugs ADD COLUMN IF NOT EXISTS public_title VARCHAR(120) DEFAULT NULL, ADD COLUMN IF NOT EXISTS public_description VARCHAR(300) DEFAULT NULL');
+    $columns = $pdo->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'slugs'")->fetchAll(PDO::FETCH_COLUMN);
+    if (array_diff(['public_title', 'public_description'], $columns)) {
+        $pdo->exec('ALTER TABLE slugs ADD COLUMN IF NOT EXISTS public_title VARCHAR(120) DEFAULT NULL, ADD COLUMN IF NOT EXISTS public_description VARCHAR(300) DEFAULT NULL');
+    }
+    if (!$pdo->query("SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'login_fails' AND INDEX_NAME = 'idx_t'")->fetchColumn()) {
+        $pdo->exec('ALTER TABLE login_fails ADD INDEX IF NOT EXISTS idx_t (t)');
+    }
+    $constraints = $pdo->query("SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'fingerprints'")->fetchAll(PDO::FETCH_COLUMN);
+    $changes = [];
+    if (!in_array('uq_fp_visit', $constraints, true)) $changes[] = 'ADD UNIQUE KEY uq_fp_visit (visit_id)';
+    if (!in_array('fk_fp_visit', $constraints, true)) {
+        $changes[] = 'ADD CONSTRAINT fk_fp_visit FOREIGN KEY (visit_id) REFERENCES visits(id) ON DELETE CASCADE';
+    }
+    if ($changes) {
+        // Never silently discard historical records during an unattended upgrade.
+        if ($pdo->query('SELECT 1 FROM fingerprints GROUP BY visit_id HAVING COUNT(*) > 1 LIMIT 1')->fetchColumn()
+            || $pdo->query('SELECT 1 FROM fingerprints f LEFT JOIN visits v ON v.id = f.visit_id WHERE v.id IS NULL LIMIT 1')->fetchColumn()) {
+            throw new RuntimeException('Duplicate or orphaned fingerprints require review', 1001);
+        }
+        $changes[] = 'DROP INDEX IF EXISTS idx_visit';
+        $pdo->exec('ALTER TABLE fingerprints ' . implode(', ', $changes));
+    }
     redact_stored_urls($pdo);
 }
 
@@ -122,11 +131,11 @@ function redact_stored_urls(PDO $pdo): void {
     // already redacted. Leave the actual redirect targets in slugs untouched.
     $last = $pdo->query('SELECT MAX(id) FROM visits')->fetchColumn();
     if ($last === null) return;
-    $read = $pdo->prepare("SELECT id, target_url, referer,
-        JSON_UNQUOTE(JSON_EXTRACT(headers_json, '$.referer')) AS header_referer
-        FROM visits WHERE id > ? AND id <= ? ORDER BY id LIMIT 500");
-    $update = $pdo->prepare("UPDATE visits SET target_url = ?, referer = ?,
-        headers_json = CASE WHEN ? THEN JSON_SET(headers_json, '$.referer', ?) ELSE headers_json END WHERE id = ?");
+    $read = $pdo->prepare("SELECT id, target_url, referer, query_string, headers_json
+        FROM visits WHERE id > ? AND id <= ? AND (target_url REGEXP '[@?#]' OR referer REGEXP '[@?#]'
+        OR query_string LIKE '%=%' OR LOWER(headers_json) REGEXP 'referer|token|key|secret|pass|pwd|auth|sess|sig|credential|jwt|bearer|cookie')
+        ORDER BY id LIMIT 500");
+    $update = $pdo->prepare('UPDATE visits SET target_url = ?, referer = ?, query_string = ?, headers_json = ? WHERE id = ?');
     $after = 0;
     do {
         $read->execute([$after, $last]);
@@ -135,10 +144,17 @@ function redact_stored_urls(PDO $pdo): void {
             $after = $row['id'];
             $target = redact_url($row['target_url']);
             $referer = redact_url($row['referer']);
-            $header = redact_url($row['header_referer']);
-            $headerChanged = $header !== $row['header_referer'];
-            if ($target !== $row['target_url'] || $referer !== $row['referer'] || $headerChanged) {
-                $update->execute([$target, $referer, (int)$headerChanged, $header, $after]);
+            $query = redact_query($row['query_string']);
+            if ($query !== null) $query = mb_substr($query, 0, 512, 'UTF-8');
+            $json = $row['headers_json'];
+            $headers = json_decode((string)$json, true);
+            if (is_array($headers) && ($clean = redact_headers($headers)) !== $headers) {
+                $json = json_encode((object)$clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            }
+            if ($target !== $row['target_url'] || $referer !== $row['referer'] || $query !== $row['query_string'] || $json !== $row['headers_json']) {
+                // Replacing many short values with REDACTED can expand a full TEXT.
+                $update->execute([$target === null ? null : mb_strcut($target, 0, 65535, 'UTF-8'),
+                    $referer === null ? null : mb_strcut($referer, 0, 65535, 'UTF-8'), $query, $json, $after]);
             }
         }
     } while (count($rows) === 500);
@@ -155,12 +171,13 @@ function find_slug(string $slug): ?array {
     return $row ?: null;
 }
 
-function slug_has_cycle(string $slug, string $target): bool {
+function slug_has_cycle(string $slug, string $target, bool $activeOnly = false): bool {
     $base = $GLOBALS['CFG']['site']['base'];
-    // Include disabled/expired links: re-enabling one must not create a cycle.
-    return target_has_cycle($slug, $target, $base, static function (string $next): ?string {
+    // At creation include inactive links. At runtime stop at the same 404 as inspection.
+    return target_has_cycle($slug, $target, $base, static function (string $next) use ($activeOnly): ?string {
         static $st = null;
-        $st ??= db()->prepare('SELECT target_url FROM slugs WHERE slug = ?');
+        $st ??= db()->prepare('SELECT target_url FROM slugs WHERE slug = ?'
+            . ($activeOnly ? ' AND enabled = 1 AND (expires_at IS NULL OR expires_at > NOW())' : ''));
         $st->execute([$next]);
         $target = $st->fetchColumn();
         $st->closeCursor();
@@ -186,11 +203,11 @@ function create_slug(string $slug, string $target, string $label, string $title,
     }
 }
 
-function change_slug(int $id, ?int $enabled): string {
+function change_slug(int $id, ?int $enabled): array {
     $pdo = db();
     $pdo->beginTransaction();
     try {
-        $st = $pdo->prepare('SELECT enabled FROM slugs WHERE id = ? FOR UPDATE');
+        $st = $pdo->prepare('SELECT slug, enabled FROM slugs WHERE id = ? FOR UPDATE');
         $st->execute([$id]);
         $row = $st->fetch();
         if (!$row) {
@@ -207,7 +224,7 @@ function change_slug(int $id, ?int $enabled): string {
             $result = 'updated';
         }
         $pdo->commit();
-        return $result;
+        return [$result, $row['slug'] ?? null];
     } finally {
         if ($pdo->inTransaction()) $pdo->rollBack();
     }
@@ -229,7 +246,13 @@ function visit_journal(array $filters, int $days): array {
                 $where[] = '0=1';
                 continue;
             }
-            $where[] = "v.$column = ?";
+            if ($column === 'ip' && strlen($filters['ip']) === 4) {
+                // Include historical rows written in IPv4-mapped IPv6 form.
+                $where[] = 'v.ip IN (?, ?)';
+                $args[] = str_repeat("\0", 10) . "\xff\xff" . $filters['ip'];
+            } else {
+                $where[] = "v.$column = ?";
+            }
             $args[] = $filters[$column];
         }
         if ($days > 0) {
@@ -254,6 +277,14 @@ function visit_journal(array $filters, int $days): array {
     } finally {
         if ($pdo->inTransaction()) $pdo->rollBack();
     }
+}
+
+function save_visit_note(int $id, mixed $note): void {
+    if (!is_string($note) || !mb_check_encoding($note, 'UTF-8') || mb_strlen($note, 'UTF-8') > 255) {
+        throw new InvalidArgumentException('Use up to 255 valid UTF-8 characters for the note.');
+    }
+    $note = trim($note);
+    db()->prepare('UPDATE visits SET note = ? WHERE id = ?')->execute([$note === '' ? null : $note, $id]);
 }
 
 function delete_visit(int $id): bool {
@@ -282,7 +313,8 @@ function insert_visit(array $v): int {
     foreach (['forwarded_for', 'user_agent', 'accept_lang', 'referer', 'target_url', 'request_path', 'query_string'] as $column) {
         if (!isset($v[$column])) continue;
         $value = mb_scrub($v[$column], 'UTF-8');
-        $v[$column] = isset($maxlen[$column]) ? mb_substr($value, 0, $maxlen[$column], 'UTF-8') : $value;
+        $v[$column] = isset($maxlen[$column]) ? mb_substr($value, 0, $maxlen[$column], 'UTF-8')
+            : mb_strcut($value, 0, 65535, 'UTF-8');
     }
     $cols = [
         'kind', 'slug', 'target_url', 'ip', 'ip_str', 'forwarded_for', 'user_agent',
@@ -297,12 +329,13 @@ function insert_visit(array $v): int {
     return (int)db()->lastInsertId();
 }
 
-function attach_fingerprint(int $visit_id, array $fp): int {
+function attach_fingerprint(int $visit_id, array $fp, ?PDO $pdo = null): int {
+    $pdo ??= db();
     $raw_json = json_encode($fp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
     // Hashes come from an unauthenticated POST: accept hex only (the admin
     // panel prints them) and cut to the CHAR(16) columns — the client sends
     // 32 chars, which strict-mode MariaDB rejects as "Data too long".
-    $hex = fn($v) => is_string($v) && preg_match('~^[0-9a-f]{8,64}$~', $v) ? substr($v, 0, 16) : null;
+    $hex = fn($v) => is_string($v) && preg_match('~\A[0-9a-f]{8,64}\z~', $v) ? substr($v, 0, 16) : null;
     // Numeric fields come from the same unauthenticated POST and feed INT/DECIMAL
     // columns. A non-numeric value ("Incorrect integer value") or one past the
     // column range ("Out of range") makes strict-mode MariaDB abort the whole
@@ -320,10 +353,11 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     };
     // Ignore structured list entries instead of warning/aborting the entire
     // fingerprint. Older clients may also send these fields as plain strings.
-    $text = fn($v) => is_scalar($v) ? (string)$v : '';
-    $list = fn($v) => is_array($v) ? implode(',', array_map($text, array_filter($v, 'is_scalar'))) : $text($v);
+    $text = fn($v) => is_scalar($v) ? mb_scrub((string)$v, 'UTF-8') : '';
+    $list = fn($v) => mb_strcut(is_array($v) ? implode(',', array_map($text, array_filter($v, 'is_scalar'))) : $text($v), 0, 65535, 'UTF-8');
     $I32 = 2147483647;
     $scr = (isset($fp['scr']) && is_array($fp['scr'])) ? $fp['scr'] : [];
+    $gpu = is_array($fp['gpu'] ?? null) ? $fp['gpu'] : [];
     $cols = [
         'visit_id'         => $visit_id,
         'canvas_hash'      => $hex($fp['canvas']    ?? null),
@@ -341,8 +375,8 @@ function attach_fingerprint(int $visit_id, array $fp): int {
         'memory_gb'        => $dec($fp['mem'] ?? null, 999.9),
         'platform'         => isset($fp['plat']) ? mb_substr($text($fp['plat']), 0, 64, 'UTF-8') : null,
         'languages'        => isset($fp['langs']) ? mb_substr($list($fp['langs']), 0, 255, 'UTF-8') : null,
-        'webgl_vendor'     => isset($fp['gpu'][0]) ? mb_substr($text($fp['gpu'][0]), 0, 120, 'UTF-8') : null,
-        'webgl_renderer'   => isset($fp['gpu'][1]) ? mb_substr($text($fp['gpu'][1]), 0, 255, 'UTF-8') : null,
+        'webgl_vendor'     => isset($gpu[0]) ? mb_substr($text($gpu[0]), 0, 120, 'UTF-8') : null,
+        'webgl_renderer'   => isset($gpu[1]) ? mb_substr($text($gpu[1]), 0, 255, 'UTF-8') : null,
         'fonts'            => isset($fp['fonts']) ? $list($fp['fonts']) : null,
         'touch_points'     => $int($fp['touch'] ?? null, 0, $I32),
         'cookies_enabled'  => isset($fp['cookies']) ? (int)(bool)$fp['cookies'] : null,
@@ -353,10 +387,10 @@ function attach_fingerprint(int $visit_id, array $fp): int {
     ];
     $names = array_keys($cols);
     $sql = 'INSERT INTO fingerprints (' . implode(',', $names) . ') VALUES (' . implode(',', array_fill(0, count($names), '?')) . ')';
-    $st = db()->prepare($sql);
+    $st = $pdo->prepare($sql);
     $st->execute(array_values($cols));
-    $fp_id = (int)db()->lastInsertId();
-    $st = db()->prepare("UPDATE visits SET fingerprint_id = ? WHERE id = ?");
+    $fp_id = (int)$pdo->lastInsertId();
+    $st = $pdo->prepare("UPDATE visits SET fingerprint_id = ? WHERE id = ?");
     $st->execute([$fp_id, $visit_id]);
     if ($st->rowCount() !== 1) throw new RuntimeException('fingerprint was not linked to its visit');
     return $fp_id;

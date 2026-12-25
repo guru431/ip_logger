@@ -5,6 +5,8 @@
 # after a code deploy keeps the current password. Idempotent.
 set -euo pipefail
 
+export -n ADMIN_PASS
+unset IPLOG_ADMIN_PASS
 ROOT=$(dirname -- "$(dirname -- "$(realpath -- "$0")")")
 ETC=/etc
 LOG_DIR=/var/log/ip_logger
@@ -21,14 +23,32 @@ fi
 cron_updater=${updater//\'/\'\\\'\'}
 cron_updater=${cron_updater//%/\\%}
 
-if [ ! -r "$ROOT/inc/config.php" ]; then
-    printf 'Missing or unreadable config: %s/inc/config.php\n' "$ROOT" >&2
+if [ -L "$ROOT/inc/config.php" ] || [ ! -f "$ROOT/inc/config.php" ] || [ ! -r "$ROOT/inc/config.php" ]; then
+    printf 'Expected a readable regular file (no symlink): %s/inc/config.php\n' "$ROOT" >&2
+    exit 1
+fi
+if [ ! -r "$ROOT/vendor/autoload.php" ]; then
+    printf '%s\n' 'Missing vendor/autoload.php. Install Composer dependencies first.' >&2
     exit 1
 fi
 
 install -d -o root -g root -m 700 "$ETC/ip_logger"
 exec 9< "$ETC/ip_logger"
 flock -x -w 30 9
+
+if [ -z "$ADMIN_PASS" ]; then
+    status=$(php "$ROOT/lib/set_admin.php" --status 9>&- </dev/null)
+    if [ "$status" = placeholder ]; then
+        ADMIN_PASS=$(openssl rand -hex 16 9>&-)
+        GENERATED=1
+    elif [ "$status" != configured ]; then
+        printf '%s\n' 'Could not determine the effective admin password status.' >&2
+        exit 1
+    elif [ -n "${ADMIN_USER:-}" ]; then
+        printf '%s\n' 'ADMIN_USER requires ADMIN_PASS on a configured installation.' >&2
+        exit 2
+    fi
+fi
 
 # Code deployed by root must not be handed back to the web account. Preserve
 # modes and groups, and leave secrets and the GeoIP data untouched.
@@ -46,18 +66,24 @@ fi
 
 # Bootstrap needs a writable error log even when schema initialization fails.
 install -d -o www-data -g adm -m 750 "$LOG_DIR"
-runuser -u www-data -- php -r 'require $argv[1]; db_init_schema();' "$ROOT/inc/bootstrap.php"
-
-if [ -z "$ADMIN_PASS" ]; then
-    status=$(php "$ROOT/lib/set_admin.php" --status)
-    if [ "$status" = placeholder ]; then
-        ADMIN_PASS=$(openssl rand -hex 16)
-        GENERATED=1
-    elif [ "$status" != configured ]; then
-        printf '%s\n' 'Could not determine the effective admin password status.' >&2
-        exit 1
-    fi
-fi
+(
+    unset ADMIN_PASS IPLOG_ADMIN_PASS
+    runuser -u www-data -- php -r '
+        $log = $argv[2] . "/error.log";
+        if (is_link($log) || (file_exists($log) && (!is_file($log) || !is_writable($log)))) {
+            fwrite(STDERR, "Expected writable regular error.log for www-data (0640 www-data:adm)\n");
+            exit(1);
+        }
+        try {
+            require $argv[1];
+            db_init_schema();
+        } catch (Throwable $e) {
+            fprintf(STDERR, "Schema init failed: %s code=%s driver=%s\n",
+                get_class($e), $e->getCode(), $e instanceof PDOException ? ($e->errorInfo[1] ?? "unknown") : "none");
+            exit(1);
+        }
+    ' "$ROOT/inc/bootstrap.php" "$LOG_DIR" 9>&- </dev/null
+)
 
 # Persist a generated password BEFORE its hash is written to config. With
 # `set -e` any later failure aborts the script; saving the
@@ -71,7 +97,8 @@ fi
 
 if [ -n "$ADMIN_PASS" ]; then
     # Via env, not argv: argv is visible to every local user in `ps`.
-    IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "${admin_args[@]}"
+    IPLOG_ADMIN_PASS="$ADMIN_PASS" php "$ROOT/lib/set_admin.php" "${admin_args[@]}" 9>&- </dev/null
+    if [ -z "$GENERATED" ]; then rm -f -- "$ETC/ip_logger/admin_pass"; fi
 fi
 
 cron="$ETC/cron.d/ip_logger_mmdb"
@@ -120,6 +147,7 @@ printf '%s\n' '# Refresh on the 2nd and retry missing monthly databases on days 
 cat > "${stages[1]}/new" <<'EOF'
 /var/log/ip_logger/*.log {
     weekly
+    maxsize 20M
     rotate 8
     compress
     delaycompress
@@ -142,6 +170,7 @@ if [ -n "$GENERATED" ]; then
     # Password already saved above (before the hash was applied); never to stdout:
     # deploy output ends up in logs and session transcripts.
     echo 'Admin login initialized. Initial password file: /etc/ip_logger/admin_pass'
+    echo 'Remove that file after saving the password securely.'
 elif [ -n "$ADMIN_PASS" ]; then
     echo 'Admin password set from ADMIN_PASS'
 else

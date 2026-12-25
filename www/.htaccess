@@ -1,25 +1,25 @@
 DirectoryIndex index.php
 Options -Indexes +FollowSymLinks
 
-<FilesMatch "^(\.|composer\.|README)">
+<FilesMatch "(?i)^(\.|composer\.|README(?:\.|$)|_common\.php$)|\.log$">
     Require all denied
 </FilesMatch>
 
-<IfModule mod_rewrite.c>
+# mod_rewrite is mandatory. Never serve protected files if it is missing.
 RewriteEngine On
 
 # block sensitive paths
-RewriteRule ^(inc|geoip|vendor|lib)(/|$) - [F,L]
+RewriteRule ^(inc|geoip|vendor|lib)(/|$) - [NC,F,L]
+RewriteRule (^|/)\. - [F,L]
 
 # admin and fp.php and robots.txt go to themselves directly
 RewriteRule ^(admin/.*|fp\.php|robots\.txt)$ - [L]
 
 # pixel hits — any *.gif/*.png/*.jpg/*.webp under root → index.php (handles + serves binary)
 # .ico explicitly excluded: browsers auto-fetch /favicon.ico, that would double-fire on direct URL opens
-RewriteRule ^[^/]+\.(gif|png|jpe?g|webp)$ index.php [L,QSA]
+RewriteRule ^[^/]+\.(gif|png|jpe?g|webp)$ index.php [NC,L,QSA]
 
 # Slugs (3-32 alnum/_-), with an optional trailing slash.
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule ^[A-Za-z0-9_-]{3,32}/?$ index.php [L,QSA]
-</IfModule>

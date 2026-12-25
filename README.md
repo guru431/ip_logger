@@ -55,6 +55,8 @@ Select **view** beside `guide`. The filter covers all dates (`days = 0`). Three 
 
 **matched** counts every result. **shown** includes up to the latest 500. **total (all)** and **today (all)** cover the entire log. Each hop through a chain of tracked links counts separately.
 
+Select an IP, country or slug to see its history. You can save a private note on a visit. **Mute my browser (1h)** excludes requests carrying the signed cookie from visits, counts and notifications. Cross-site images in webmail may omit the cookie. **Open destination directly** skips the selected short link.
+
 ## Privacy and retention
 
 Use ip_logger for your own communications. Explain the tracking to recipients and obtain any required consent. IP addresses, headers and browser fingerprints can contain personal data. Use issue names as markers and keep personal details and credentials out of URLs.
@@ -76,19 +78,24 @@ The bundled scripts target a **single administrator on Debian**. Review the path
 1. Deploy only the **contents of [`www/`](www/)**, including `.htaccess`, to `/var/www/ip_logger`. Point Apache there. Keep the repository root outside the web server's document root.
 2. On the server, copy [`inc/config.php.example`](www/inc/config.php.example) to `inc/config.php`. Set `site.base`, `site.tz`, the database connection and Telegram settings. The bot can also read `IP_LOGGER_TG_TOKEN` and `IP_LOGGER_TG_CHAT` from the PHP environment.
 3. Put the database password in the file configured by `db.pass_file`. Restrict access to both files and check that `www-data` can read them. Verify that private directories and hidden files are inaccessible over HTTP.
-4. Install the dependencies, initialize the schema and fetch both GeoIP databases on the server.
+4. On a fresh host, run Composer as your unprivileged user in a temporary directory. Copy the dependencies into the root-owned site, initialize the schema and fetch both GeoIP databases.
 
 ```bash
-composer install --working-dir=/var/www/ip_logger
+set -e
+build=$(mktemp -d)
+cp /var/www/ip_logger/composer.json "$build/"
+composer install --no-dev --working-dir="$build"
+chmod -R a+rX "$build/vendor"
+sudo cp -R "$build/vendor" /var/www/ip_logger/
 sudo bash /var/www/ip_logger/lib/setup.sh
 sudo runuser -u www-data -- /bin/bash /var/www/ip_logger/lib/mmdb_update.sh
 ```
 
-With the default password placeholder, setup saves the initial password in `/etc/ip_logger/admin_pass`. Sign in at `/admin/` over HTTPS. Create a test link and try the [newsletter example](#one-newsletter-three-requests-for-the-guide).
+With the default password placeholder, setup saves the initial password in `/etc/ip_logger/admin_pass`. Store the password securely and remove that file. Sign in at `/admin/` over HTTPS. Create a test link and try the [newsletter example](#one-newsletter-three-requests-for-the-guide). When enabled, Telegram also reports successful sign-ins and new login blocks.
 
 ### Development
 
-From the repository root, with PHP, Composer, Node.js, Bash, `timeout` and `openssl` available, run the offline checks after installing dependencies. Use Git Bash on Windows.
+From the repository root, with PHP, Composer, Node.js, Bash, `timeout`, `gzip`, `gunzip` and `openssl` available, run the offline checks after installing dependencies. Use Git Bash on Windows.
 
 ```bash
 composer install --working-dir=www
@@ -96,6 +103,7 @@ php tests/smoke.php
 ```
 
 The suite checks PHP syntax, parsing and redaction, redirect JavaScript, notifications and maintenance scripts. MariaDB, browser redirects and Telegram delivery have [separate checks](docs/operations.ru.md#тесты).
+The success markers are `ALL PASS` for smoke and `INTEGRATION PASS` for MariaDB.
 
 ## Architecture
 
