@@ -24,7 +24,8 @@ IPLOG_TEST_REAL_FLOCK=$(command -v flock || true)
 export IPLOG_TEST_REAL_FLOCK
 real_php=${PHP_BINARY:-$(command -v php)}
 if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then real_php=$(cygpath -u "$real_php"); fi
-export PATH="$(dirname "$real_php"):$PATH"
+PATH="$(dirname "$real_php"):$PATH"
+export PATH
 if [ -z "$IPLOG_TEST_REAL_FLOCK" ]; then printf '  SKIP real flock unavailable, using lock fixture\n'; fi
 
 flock() {
@@ -62,7 +63,7 @@ export IPLOG_TEST_FIXTURES="$project/tests/fixtures"
 curl() {
     printf '%s\n' "${@: -1}" >> "$IPLOG_TEST_DOWNLOADS"
     [[ "$*" == *"--proto =https --proto-redir =https"* && "$*" == *"--max-filesize "* && "$*" == *"--retry 2"* ]] || return 1
-    local archive=${@: -2:1}
+    local archive="${*: -2:1}"
     if [[ "$*" == *dbip-city-* ]]; then
         case "$IPLOG_TEST_MODE" in
             interrupt) kill -TERM "$BASHPID"; return 1 ;;
@@ -273,7 +274,7 @@ sudo() { return 127; }
 runuser() {
     [ "$#" -eq 8 ] || return 1
     [ -z "${ADMIN_PASS:-}" ] && [ -z "${IPLOG_ADMIN_PASS:-}" ] || return 1
-    if { : <&9; } 2>/dev/null || read -r secret; then return 1; fi
+    if { : <&9; } 2>/dev/null || read -r; then return 1; fi
     [ "$1 $2 $3 $4" = '-u www-data -- php' ] || return 1
     shift 4
     [ "$1" = '-r' ] || return 1
