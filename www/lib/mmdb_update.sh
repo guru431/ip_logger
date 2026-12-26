@@ -60,16 +60,18 @@ trap 'rm -f -- "$staging/city.mmdb" "$staging/asn.mmdb" "$staging/month" "$stagi
 trap 'exit 1' HUP INT TERM
 
 download_mmdb() {
-    local limit=$((256 * 1024 * 1024))
+    local limit=$((256 * 1024 * 1024)) unpack_status=0
     curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 \
         --max-filesize 134217728 --connect-timeout 15 --speed-time 30 --speed-limit 10240 \
         --max-time 300 --retry 2 --retry-delay 5 --output "$staging/archive.gz" "$url" || return 1
-    gunzip -c "$staging/archive.gz" | head -c "$((limit + 1))" > "$tmp" || return 1
+    # head can give gunzip SIGPIPE at the cap. Check size before handling pipefail.
+    gunzip -c "$staging/archive.gz" | head -c "$((limit + 1))" > "$tmp" || unpack_status=$?
     bytes=$(wc -c < "$tmp") || return 1
     if [ "$bytes" -gt "$limit" ]; then
         printf 'Unpacked database exceeds size limit\n' >&2
         return 1
     fi
+    [ "$unpack_status" -eq 0 ] || return 1
     php "$VALIDATOR" "$tmp" "$kind"
 }
 

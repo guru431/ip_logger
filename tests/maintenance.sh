@@ -52,6 +52,8 @@ case "$mode" in
 script=$(< "${1:-$project/www/lib/mmdb_update.sh}")
 validator_line='VALIDATOR="$LIB_DIR/check_mmdb.php"'
 script=${script/"$validator_line"/"VALIDATOR=\"$project/www/lib/check_mmdb.php\""}
+# Exercise the real gunzip | head pipeline without writing 256 MiB in smoke.
+script=${script/'256 * 1024 * 1024'/'64 * 1024'}
 printf '%s\n' "$script" > "$fixture/lib/mmdb_update.sh"
 export IPLOG_TEST_SCRIPT="$fixture/lib/mmdb_update.sh"
 printf 'MaxMind.com' > "$IPLOG_TEST_PAYLOAD"
@@ -69,6 +71,8 @@ curl() {
             interrupt) kill -TERM "$BASHPID"; return 1 ;;
             fail) printf 'synthetic download failure\n' >&2; return 22 ;;
             badgzip) printf 'not gzip' > "$archive"; return 0 ;;
+            truncated) gzip -c "$IPLOG_TEST_FIXTURES/city.mmdb" | head -c -8 > "$archive"; return ;;
+            oversized) head -c 2097152 /dev/zero | gzip -1 > "$archive"; return ;;
             invalid) printf 'not an MMDB' | gzip > "$archive"; return 0 ;;
         esac
         gzip -c "$IPLOG_TEST_FIXTURES/city.mmdb" > "$archive"
@@ -142,6 +146,16 @@ grep -q 'fail city .*gzip' "$IPLOG_TEST_LOG"
 grep -qx 'previous city' "$IPLOG_TEST_GEO/dbip-city.mmdb"
 cmp "$IPLOG_TEST_FIXTURES/asn.mmdb" "$IPLOG_TEST_GEO/dbip-asn.mmdb"
 printf '  ok   malformed and wrong-type bases fail validation and the updater keeps the working file\n'
+# A missing gzip trailer can leave a complete, otherwise valid MMDB.
+if IPLOG_TEST_MODE=truncated bash "$IPLOG_TEST_SCRIPT"; then exit 1; fi
+grep -qx 'previous city' "$IPLOG_TEST_GEO/dbip-city.mmdb"
+if IPLOG_TEST_MODE=oversized bash "$IPLOG_TEST_SCRIPT"; then exit 1; fi
+grep -q 'fail city .*Unpacked database exceeds size limit' "$IPLOG_TEST_LOG" || {
+    cat "$IPLOG_TEST_LOG" >&2
+    exit 1
+}
+grep -qx 'previous city' "$IPLOG_TEST_GEO/dbip-city.mmdb"
+printf '  ok   updater rejects truncated gzip and reports oversized databases despite SIGPIPE\n'
 for IPLOG_TEST_MODE in publishfail logfail; do
     printf 'previous city\n' > "$IPLOG_TEST_GEO/dbip-city.mmdb"
     : > "$IPLOG_TEST_DOWNLOADS"
