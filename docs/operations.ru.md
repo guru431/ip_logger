@@ -371,8 +371,9 @@ SELECT COUNT(*) FROM visits WHERE id IN (123, 124);
 
 Отдельные проверки — `php -d max_execution_time=30 tests/regressions.php` и
 `/bin/bash tests/maintenance.sh` на Debian. В Windows PowerShell для второго сценария
-используйте `& 'C:/Program Files/Git/bin/bash.exe' tests/maintenance.sh`. У обновления GeoIP
-и установки отдельные лимиты по 30 с. Точечный линт: `php -l <файл.php>` или
+используйте `& 'C:/Program Files/Git/bin/bash.exe' tests/maintenance.sh`. Сценарии обновления GeoIP
+и установки выполняются параллельно в отдельных временных каталогах, с лимитом 30 с на каждый.
+Точечный линт: `php -l <файл.php>` или
 `bash -n <файл.sh>`, по одному файлу.
 
 Проверку MariaDB запускают командой `php -d max_execution_time=30 tests/integration.php` на Windows/Debian с отдельным локальным

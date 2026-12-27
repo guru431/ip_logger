@@ -2,19 +2,37 @@
 # Offline updater and setup regressions in separate temporary fixtures.
 set -euo pipefail
 mode=${1:-all}
-if [[ "$mode" == --updater || "$mode" == --setup ]]; then
-    shift
-else
-    status=0
-    timeout 30 "$BASH" "$0" --updater "$@" || status=1
-    timeout 30 "$BASH" "$0" --setup || status=1
-    exit "$status"
-fi
+updater_scenarios=(--updater-validation --updater-publication --updater-scheduled)
+setup_scenarios=(--setup-replay --setup-failures --setup-credentials)
+case "$mode" in
+    --updater-validation|--updater-publication|--updater-scheduled|--setup-replay|--setup-failures|--setup-credentials) shift ;;
+    *)
+        case "$mode" in
+            --updater) shift; scenarios=("${updater_scenarios[@]}") ;;
+            --setup) shift; scenarios=("${setup_scenarios[@]}") ;;
+            *) scenarios=("${updater_scenarios[@]}" "${setup_scenarios[@]}") ;;
+        esac
+        # Scenarios use private fixtures and can run concurrently.
+        status=0
+        pids=()
+        for scenario in "${scenarios[@]}"; do
+            timeout 30 "$BASH" "$0" "$scenario" "$@" &
+            pids+=("$!")
+        done
+        for index in "${!pids[@]}"; do
+            wait "${pids[index]}" || {
+                printf 'FAIL: %s exited %s\n' "${scenarios[index]}" "$?" >&2
+                status=1
+            }
+        done
+        exit "$status" ;;
+esac
 project=$(dirname "$(dirname "$(realpath "$0")")")
 tmp_parent=${TMPDIR:-/tmp}
 if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then tmp_parent=$(cygpath -u "$tmp_parent"); fi
 fixture=$(mktemp -d "$tmp_parent/iplog-maintenance.XXXXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
+trap 'exit 1' HUP INT TERM
 mkdir "$fixture/geoip" "$fixture/bin" "$fixture/lib"
 export IPLOG_TEST_GEO="$fixture/geoip" IPLOG_TEST_CANARY="$fixture/canary"
 export IPLOG_TEST_PAYLOAD="$fixture/payload" IPLOG_TEST_LOG="$fixture/log"
@@ -47,7 +65,7 @@ chmod +x "$fixture/bin/chown"
 export PATH="$fixture/bin:$PATH"
 
 case "$mode" in
---updater)
+--updater-*)
 # Run under a fixture root, using the real MaxMind reader from the checkout.
 script=$(< "${1:-$project/www/lib/mmdb_update.sh}")
 validator_line='VALIDATOR="$LIB_DIR/check_mmdb.php"'
@@ -56,11 +74,7 @@ script=${script/"$validator_line"/"VALIDATOR=\"$project/www/lib/check_mmdb.php\"
 script=${script/'256 * 1024 * 1024'/'64 * 1024'}
 printf '%s\n' "$script" > "$fixture/lib/mmdb_update.sh"
 export IPLOG_TEST_SCRIPT="$fixture/lib/mmdb_update.sh"
-printf 'MaxMind.com' > "$IPLOG_TEST_PAYLOAD"
-head -c 100000 /dev/zero >> "$IPLOG_TEST_PAYLOAD"
 export IPLOG_TEST_FIXTURES="$project/tests/fixtures"
-"$real_php" -r 'file_put_contents($argv[2], str_replace("GeoLite2-ASN", "TestData-ASN", file_get_contents($argv[1])));' \
-    "$project/tests/fixtures/asn.mmdb" "$IPLOG_TEST_INCOMPATIBLE"
 
 curl() {
     printf '%s\n' "${@: -1}" >> "$IPLOG_TEST_DOWNLOADS"
@@ -96,7 +110,13 @@ date() {
     esac
 }
 export -f curl logger stat id date
+    ;;
+esac
 
+case "$mode" in
+--updater-validation)
+printf 'MaxMind.com' > "$IPLOG_TEST_PAYLOAD"
+head -c 100000 /dev/zero >> "$IPLOG_TEST_PAYLOAD"
 printf 'untouched\n' > "$IPLOG_TEST_CANARY"
 # Source in the same shell whose $$ is used for the old predictable filename.
 result=0
@@ -156,6 +176,11 @@ grep -q 'fail city .*Unpacked database exceeds size limit' "$IPLOG_TEST_LOG" || 
 }
 grep -qx 'previous city' "$IPLOG_TEST_GEO/dbip-city.mmdb"
 printf '  ok   updater rejects truncated gzip and reports oversized databases despite SIGPIPE\n'
+    ;;
+
+--updater-publication)
+"$real_php" -r 'file_put_contents($argv[2], str_replace("GeoLite2-ASN", "TestData-ASN", file_get_contents($argv[1])));' \
+    "$IPLOG_TEST_FIXTURES/asn.mmdb" "$IPLOG_TEST_INCOMPATIBLE"
 for IPLOG_TEST_MODE in publishfail logfail; do
     printf 'previous city\n' > "$IPLOG_TEST_GEO/dbip-city.mmdb"
     : > "$IPLOG_TEST_DOWNLOADS"
@@ -188,8 +213,9 @@ fi
 grep -qx 'previous ASN' "$IPLOG_TEST_GEO/dbip-asn.mmdb" || { cat "$fixture/update-error" >&2; exit 1; }
 grep -q 'TestData-ASN' "$IPLOG_TEST_LOG" || { cat "$IPLOG_TEST_LOG" >&2; exit 1; }
 printf '  ok   publishing, logger and app-incompatible MMDB failures preserve independent updates\n'
+    ;;
 
-rm -f -- "$IPLOG_TEST_GEO/.city.month" "$IPLOG_TEST_GEO/.asn.month"
+--updater-scheduled)
 printf 'previous city\n' > "$IPLOG_TEST_GEO/dbip-city.mmdb"
 IPLOG_TEST_MODE=fail
 if bash "$IPLOG_TEST_SCRIPT" --scheduled 2>"$fixture/update-error"; then exit 1; fi
@@ -242,8 +268,10 @@ fi
 grep -q 'Run this updater as www-data, not root' "$fixture/root-output"
 printf '  ok   updater refuses privileged execution\n'
     ;;
+esac
 
---setup)
+case "$mode" in
+--setup-*)
 # Replay setup without privileges, DB access, or writes to actual /etc paths.
 site="$fixture/site with space"
 setup="$site/lib/setup.sh"
@@ -261,23 +289,6 @@ return [
 ];
 EOF
 cp "$project/www/lib/set_admin.php" "$site/lib/set_admin.php"
-if [[ "$OSTYPE" == linux* && "$EUID" -eq 0 ]]; then
-    # Let the www-data subprocess traverse the fixture to read config.php.
-    chmod 711 "$fixture"
-    cp "$site/inc/config.php" "$site/inc/config.saved"
-    cat > "$site/inc/config.php" <<'EOF'
-<?php
-if (posix_geteuid() === 0 || getenv('ADMIN_PASS') !== false || getenv('IPLOG_ADMIN_PASS') !== false
-    || fgets(STDIN) !== false) exit(9);
-fwrite(STDERR,"synthetic startup warning\n");
-return require __DIR__.'/config.saved';
-EOF
-    [ "$(ADMIN_PASS=hidden IPLOG_ADMIN_PASS=hidden PATH="$fixture/bin" "$real_php" "$site/lib/set_admin.php" --status <<< 'hidden')" = configured ]
-    mv "$site/inc/config.saved" "$site/inc/config.php"
-    printf '  ok   set_admin reads config as www-data with a restricted PATH\n'
-else
-    printf '  SKIP set_admin privilege drop requires Linux root and www-data\n'
-fi
 printf 'db password fixture\n' > "$site/.iplog_db_pass"
 printf 'code fixture\n' > "$site/lib/mmdb_update.sh"
 install() {
@@ -316,6 +327,28 @@ script=$(< "$project/www/lib/setup.sh")
 script=${script/'ETC=/etc'/'ETC="$IPLOG_TEST_ETC"'}
 script=${script/'LOG_DIR=/var/log/ip_logger'/'LOG_DIR="$IPLOG_TEST_LOG_DIR"'}
 printf '%s\n' "$script" > "$setup"
+    ;;
+esac
+
+case "$mode" in
+--setup-replay)
+if [[ "$OSTYPE" == linux* && "$EUID" -eq 0 ]]; then
+    # Let the www-data subprocess traverse the fixture to read config.php.
+    chmod 711 "$fixture"
+    cp "$site/inc/config.php" "$site/inc/config.saved"
+    cat > "$site/inc/config.php" <<'EOF'
+<?php
+if (posix_geteuid() === 0 || getenv('ADMIN_PASS') !== false || getenv('IPLOG_ADMIN_PASS') !== false
+    || fgets(STDIN) !== false) exit(9);
+fwrite(STDERR,"synthetic startup warning\n");
+return require __DIR__.'/config.saved';
+EOF
+    [ "$(ADMIN_PASS=hidden IPLOG_ADMIN_PASS=hidden PATH="$fixture/bin" "$real_php" "$site/lib/set_admin.php" --status <<< 'hidden')" = configured ]
+    mv "$site/inc/config.saved" "$site/inc/config.php"
+    printf '  ok   set_admin reads config as www-data with a restricted PATH\n'
+else
+    printf '  SKIP set_admin privilege drop requires Linux root and www-data\n'
+fi
 : > "$IPLOG_TEST_LOG"
 bash "$setup" > /dev/null
 grep -qx 'schema init as www-data' "$IPLOG_TEST_LOG"
@@ -365,7 +398,9 @@ grep -q installed "$site/inc/config.php"
 [ ! -e "$fixture/etc/ip_logger/admin_pass" ]
 if grep -qx 'admin password set' "$IPLOG_TEST_LOG"; then exit 1; fi
 printf '  ok   setup installs an unprivileged cron and preserves secrets/shared modes\n'
+    ;;
 
+--setup-failures)
 printf 'working cron\n' > "$fixture/etc/cron.d/ip_logger_mmdb"
 printf 'working logrotate\n' > "$fixture/etc/logrotate.d/ip_logger"
 if IPLOG_TEST_FAIL_JOB=1 bash "$setup" > "$fixture/setup-output" 2>&1; then
@@ -404,8 +439,12 @@ for failure in schema admin; do
     [ ! -e "$fixture/etc/logrotate.d/ip_logger" ]
     printf '  ok   %s failure leaves recurring jobs uninstalled\n' "$failure"
 done
+    ;;
 
-# First install saves the generated password privately before applying its hash.
+--setup-credentials)
+# An explicit password removes any obsolete generated password file.
+mkdir -- "$fixture/etc/ip_logger"
+: > "$IPLOG_TEST_LOG"
 printf 'obsolete\n' > "$fixture/etc/ip_logger/admin_pass"
 ADMIN_PASS=fixture-pass IPLOG_ADMIN_PASS=secret bash "$setup" > "$fixture/setup-output" 2>&1 <<< 'stdin-secret'
 [ ! -e "$fixture/etc/ip_logger/admin_pass" ]
@@ -421,6 +460,7 @@ if IPLOG_ADMIN_PASS=fixture-new "$real_php" "$site/lib/set_admin.php" > "$fixtur
 cmp "$fixture/ambiguous-config" "$site/inc/config.php"
 printf '  ok   active admin credentials change, commented values stay intact, and login changes only when explicit\n'
 
+# First install saves the generated password privately before applying its hash.
 printf "<?php return ['admin' => ['user' => 'owner', 'pass_hash' => '<bcrypt-hash>']];\n" > "$site/inc/config.php"
 : > "$IPLOG_TEST_LOG"
 bash "$setup" > "$fixture/setup-output" 2>&1
