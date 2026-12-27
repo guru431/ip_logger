@@ -372,6 +372,23 @@ with_test_database($server, $name, static function (&$pdo) use ($server, $name):
     $_SERVER['REMOTE_ADDR'] = '192.0.2.1';
     login_fails_reset();
     ensure((int)$pdo->query('SELECT COUNT(*) FROM login_fails')->fetchColumn() === 0, 'mapped IPv4 shares one guard key');
+    $conflicts = ['DELETE FROM login_fails WHERE t', 'SELECT n FROM login_fails'];
+    $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [ObservedStatement::class, [static function (string $sql) use (&$conflicts): void {
+        if ($conflicts && str_starts_with($sql, $conflicts[0])) {
+            array_shift($conflicts);
+            $error = new PDOException('Simulated InnoDB deadlock');
+            $error->errorInfo = ['40001', 1213];
+            throw $error;
+        }
+    }]]);
+    try {
+        $allowed = login_attempt_allowed($last);
+    } finally {
+        $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
+    }
+    ensure($allowed && !$last && !$conflicts && (int)$pdo->query('SELECT n FROM login_fails')->fetchColumn() === 1,
+        'deadlocks in expiry and reservation retry without charging an extra slot');
+    login_fails_reset();
     $note = str_repeat('😀',255);
     save_visit_note($pixel, $note);
     foreach ([$note.'x', "\xff", []] as $invalid) {

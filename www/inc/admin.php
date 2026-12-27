@@ -58,25 +58,32 @@ function login_attempt_allowed(?bool &$last = null): bool {
     $last = false;
     $ip = login_key();
     $pdo = db();
-    $pdo->prepare('DELETE FROM login_fails WHERE t <= UNIX_TIMESTAMP() - ? ORDER BY t LIMIT 200')
-        ->execute([LOGIN_LOCK_SEC]);
-    $pdo->beginTransaction();
-    try {
-        $pdo->prepare('INSERT INTO login_fails (ip, n, t) VALUES (?, 0, UNIX_TIMESTAMP())
-            ON DUPLICATE KEY UPDATE n = IF(t <= UNIX_TIMESTAMP() - ?, 0, n)')
-            ->execute([$ip, LOGIN_LOCK_SEC]);
-        $st = $pdo->prepare('UPDATE login_fails SET n = n + 1, t = UNIX_TIMESTAMP() WHERE ip = ? AND n < ?');
-        $st->execute([$ip, LOGIN_MAX_FAILS]);
-        $allowed = $st->rowCount() === 1;
-        if ($allowed) {
-            $st = $pdo->prepare('SELECT n FROM login_fails WHERE ip = ?');
-            $st->execute([$ip]);
-            $last = (int)$st->fetchColumn() === LOGIN_MAX_FAILS;
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $pdo->prepare('DELETE FROM login_fails WHERE t <= UNIX_TIMESTAMP() - ? ORDER BY t LIMIT 200')
+                ->execute([LOGIN_LOCK_SEC]);
+            $pdo->beginTransaction();
+            $pdo->prepare('INSERT INTO login_fails (ip, n, t) VALUES (?, 0, UNIX_TIMESTAMP())
+                ON DUPLICATE KEY UPDATE n = IF(t <= UNIX_TIMESTAMP() - ?, 0, n)')
+                ->execute([$ip, LOGIN_LOCK_SEC]);
+            $st = $pdo->prepare('UPDATE login_fails SET n = n + 1, t = UNIX_TIMESTAMP() WHERE ip = ? AND n < ?');
+            $st->execute([$ip, LOGIN_MAX_FAILS]);
+            $allowed = $st->rowCount() === 1;
+            $threshold = false;
+            if ($allowed) {
+                $st = $pdo->prepare('SELECT n FROM login_fails WHERE ip = ?');
+                $st->execute([$ip]);
+                $threshold = (int)$st->fetchColumn() === LOGIN_MAX_FAILS;
+            }
+            $pdo->commit();
+            $last = $threshold;
+            return $allowed;
+        } catch (PDOException $e) {
+            // Concurrent expiry sweeps and slot reservations can deadlock in InnoDB.
+            if (($e->errorInfo[1] ?? null) !== 1213 || $attempt === 3) throw $e;
+        } finally {
+            if ($pdo->inTransaction()) $pdo->rollBack();
         }
-        $pdo->commit();
-        return $allowed;
-    } finally {
-        if ($pdo->inTransaction()) $pdo->rollBack();
     }
 }
 
